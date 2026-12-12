@@ -1,0 +1,9 @@
+## PICO 网关组件依赖
+##
+## ArduinoJson：gateway.cpp 用于遥测/事件 JSON 的组装与解析
+##   （与 S3 侧同版本，保证两端协议字段一致）。
+##
+## 首次 `idf build` 会自动下载到 managed_components/（已在根 .gitignore 中忽略）。
+dependencies:
+  idf: ">=5.0"
+  bblanchon/arduinojson: "^7.4.2"

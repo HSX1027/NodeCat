@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0.0",
+  "name": "over_reach",
+  "rules": [
+    {
+      "id": "r1",
+      "when": { "type": "key_press", "key": "KEY1", "mode": "single" },
+      "then": [
+        { "do": "self_destruct" }
+      ]
+    }
+  ]
+}

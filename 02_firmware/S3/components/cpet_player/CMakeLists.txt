@@ -1,0 +1,13 @@
+idf_component_register(
+    SRCS
+        "src/cpet_player.c"
+        "src/cpet_decoder.c"
+        "third_party/minimp3/minimp3.c"
+    INCLUDE_DIRS
+        "include"
+        "third_party/minimp3"
+    REQUIRES
+        esp_system
+        esp_timer
+        freertos
+)

@@ -1,0 +1,73 @@
+dependencies:
+  bblanchon/arduinojson:
+    dependencies: []
+    source:
+      path: ./managed_components/bblanchon__arduinojson
+      type: local
+    version: 7.4.3
+  espressif/cmake_utilities:
+    dependencies:
+    - name: idf
+      version: '>=4.1'
+    source:
+      path: ./managed_components/espressif__cmake_utilities
+      type: local
+    version: 0.5.3
+  espressif/esp_lcd_co5300:
+    dependencies:
+    - name: espressif/cmake_utilities
+      version: 0.*
+    - name: idf
+      version: '>=5.4'
+    source:
+      path: ./managed_components/espressif__esp_lcd_co5300
+      type: local
+    version: 2.2.0
+  espressif/esp_tinyusb:
+    dependencies:
+    - name: idf
+      version: '>=5.0'
+    - name: espressif/tinyusb
+      public: true
+      version: '>=0.14.2'
+    source:
+      path: ./managed_components/espressif__esp_tinyusb
+      type: local
+    version: 1.7.6~2
+  espressif/tinyusb:
+    dependencies:
+    - name: idf
+      version: '>=5.0'
+    source:
+      path: ./managed_components/espressif__tinyusb
+      type: local
+    targets:
+    - esp32s2
+    - esp32s3
+    - esp32p4
+    - esp32h4
+    - esp32s31
+    version: 0.21.0~6
+  idf:
+    source:
+      type: idf
+    version: 5.5.3
+  joltwallet/littlefs:
+    dependencies:
+    - name: idf
+      version: '>=5.0'
+    source:
+      path: ./managed_components/joltwallet__littlefs
+      type: local
+    version: 1.22.3
+direct_dependencies:
+- bblanchon/arduinojson
+- espressif/cmake_utilities
+- espressif/esp_lcd_co5300
+- espressif/esp_tinyusb
+- espressif/tinyusb
+- idf
+- joltwallet/littlefs
+manifest_hash: b10fd6264aef4777960c7bf580dd2dfd9ba1508ea9f78f83ca28b1da29fa4308
+target: esp32s3
+version: 2.0.0

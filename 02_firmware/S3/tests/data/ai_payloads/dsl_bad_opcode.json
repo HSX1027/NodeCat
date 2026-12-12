@@ -1,0 +1,9 @@
+{
+  "format": "cpet-dsl",
+  "version": 2,
+  "name": "wrong_opcode",
+  "code": [
+    { "op": "teleport_the_pet" },
+    { "op": "out" }
+  ]
+}

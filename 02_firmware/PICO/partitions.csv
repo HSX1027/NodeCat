@@ -1,0 +1,27 @@
+# ESP32-PICO-MINI-02-N8R2 - 8MB flash partition table
+#
+# NOTE: keep this file ASCII-only, for the same reason S3's table says so:
+#   ESP-IDF's partition_table generator reads this CSV with the platform default
+#   encoding (GBK / cp936 on a zh-CN Windows host). Non-ASCII comments here break
+#   the build with UnicodeDecodeError -- and only on the next CLEAN build, so the
+#   failure appears long after the edit that caused it. This file carried Chinese
+#   comments and did exactly that; it was measured, not guessed:
+#     python -c "open('partitions.csv').read()"  ->  UnicodeDecodeError: 'gbk'
+#       codec can't decode byte 0x94 in position 28
+#   Hygiene V21 now enforces this on every partition table so the warning does not
+#   have to live in a comment that nobody reads.
+#
+# v29 change (2026-10): app slots 2MB -> 3MB
+#   Reason: WiFi plus dual-mode Bluetooth (BLE HID + Classic A2DP) all enabled
+#           brings the image to 1.51MB; a 2MB slot left only 25% free, which could
+#           not hold the BLE HID transport plus headroom for future OTA.
+#   Cost:   spiffs 3.875MB -> 1.875MB (PICO has no large-file need; assets live on
+#           the S3's TF card)
+#
+# Name,     Type, SubType,  Offset,   Size,      Flags
+nvs,        data, nvs,      0x9000,   0x5000,
+otadata,    data, ota,      0xe000,   0x2000,
+app0,       app,  ota_0,    0x10000,  0x300000,
+app1,       app,  ota_1,    0x310000, 0x300000,
+spiffs,     data, spiffs,   0x610000, 0x1E0000,
+coredump,   data, coredump, 0x7F0000, 0x10000,

@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""
+CyberPet 全板软硬件数字孪生端到端自动化测试 (test_digital_twin.py)。
+覆盖：
+  1. PMIC TG28 红线拦截 (0x22/0x23/0x61-0x68) 与 REG82 <= 3400mV 硬钳位；
+  2. KEY1 短按/长按与 2.0s 安全关机 L4_OFF（含 QSPI/I2S/HSPI 跨域浮空先后顺序验证）；
+  3. IMU (QMI8658A) 1Hz/20Hz 门控、摇晃触发骰子 DSL 技能 + DLDO1 马达日志 + 1.2s 锁存清除；
+  4. DPS368 rawP==0 / -8388608 防脏值守卫 + calibrate_floor 气压楼层估算 + 示例校园 16 顶点围栏；
+  5. Wi-Fi prio 0..3 选网、CST820 触摸与 A2DP 音频边界；
+  6. twin_api.py 全 7 条 HTTP 路由、真实 410x502 R=112 PNG 输出与视觉自检验收；
+  7. twin_cli.py 命令行离线导出验证。
+"""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+
+from PIL import Image
+
+CUR_DIR = os.path.dirname(os.path.abspath(__file__))
+if CUR_DIR not in sys.path:
+    sys.path.insert(0, CUR_DIR)
+
+from board_twin import CyberPetBoardTwin  # noqa: E402
+from twin_api import create_twin_server  # noqa: E402
+from twin_cli import DEMO_DICE_SKILL  # noqa: E402
+
+
+def http_req(base_url, method, path, body=None):
+    hdrs = {}
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(base_url + path, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+def main():
+    passed = 0
+    failed = 0
+
+    def check(cond, name):
+        nonlocal passed, failed
+        if cond:
+            passed += 1
+            print("  [PASS] %s" % name)
+        else:
+            failed += 1
+            print("  [FAIL] %s" % name)
+
+    print("========================================")
+    print("  CyberPet Digital Twin 端到端测试")
+    print("========================================")
+
+    # ── 1. PMIC TG28 红线拦截 & DCDC1 硬钳位 ──
+    twin = CyberPetBoardTwin(session_id="unit_1")
+    r_22 = twin.pmic_write(0x22, 0x03)
+    r_23 = twin.pmic_write(0x23, 0x10)
+    r_64 = twin.pmic_write(0x64, 0x20)
+    check(
+        not r_22["ok"] and r_22["blocked"]
+        and not r_23["ok"] and r_23["blocked"]
+        and not r_64["ok"] and r_64["blocked"]
+        and len(twin.security_violations) == 3,
+        "PMIC 红线写 0x22 / 0x23 / 0x64 立即拦截并记录 3 条安全违例",
+    )
+
+    r_82_hi = twin.pmic_write(0x82, 0x17)  # 尝试设 3800mV
+    check(
+        r_82_hi["ok"] and r_82_hi["clamped"] and twin.pmic["dcdc1_mv"] == 3400
+        and len(twin.security_violations) == 4,
+        "PMIC REG82=0x17 硬钳位 <=3400mV 并记录过压违例",
+    )
+
+    # ── 2. DPS368 rawP==0 守卫 + 气压楼层估算 + 示例校园 16 顶点围栏 ──
+    p_before = twin.env["pressure_hpa"]
+    twin.update_sensors({"raw_pressure": 0})
+    twin.update_sensors({"raw_pressure": -8388608})
+    twin.update_sensors({"pressure_hpa": 0.0})
+    check(
+        twin.env["pressure_hpa"] == p_before and twin.env["baro_guard_hits"] == 3,
+        "DPS368 rawP==0 / -8388608 / 0.0hPa 脏值全部拒收并保留原有效气压",
+    )
+
+    twin.update_sensors({"fix": True, "lat": 30.00090, "lon": 120.00192, "pressure_hpa": 1013.25})
+    cal_res = twin.calibrate_floor(1)
+    # 上升 2 层 (7.6m)，对应海平面附近约减少 ~0.91 hPa -> ~1012.34 hPa -> 估算 3F
+    twin.update_sensors({"pressure_hpa": 1012.30})
+    check(
+        cal_res["ok"]
+        and twin.campus_match["name"] == "教学楼A"
+        and twin.env["floor_est"] == 3
+        and twin.place_label == "教学楼A 3F",
+        "教学楼A GPS 围栏 + calibrate_floor(1) + 气压升降估算 3F (%s)" % twin.place_label,
+    )
+
+    # 切到校外虚构坐标与操场坐标
+    twin.update_sensors({"fix": True, "lat": 30.0080, "lon": 120.0080})
+    outside_lbl = twin.place_label
+    twin.update_sensors({"fix": True, "lat": 30.00145, "lon": 120.00042})
+    playground_lbl = twin.place_label
+    check(outside_lbl == "校外" and playground_lbl == "操场",
+          "示例校园 16 顶点围栏识别 校外/操场 (%s / %s)" % (outside_lbl, playground_lbl))
+
+    # ── 3. Wi-Fi prio 0..3 选网 & A2DP 硬件边界 ──
+    twin.update_sensors({
+        "wifi_profiles": [
+            {"ssid": "Campus-Open", "prio": 0, "available": False},
+            {"ssid": "MyPhone-5G", "prio": 1, "available": True},
+            {"ssid": "HomeNet", "prio": 2, "available": True},
+        ],
+        "a2dp_state": "CONNECTED",
+        "audio_playing": True,
+    })
+    check(
+        twin.wifi["active_ssid"] == "MyPhone-5G"
+        and twin.wifi["active_prio"] == 1
+        and twin.audio["has_speaker"] is False
+        and twin.audio["playing"] is True,
+        "Wi-Fi prio 0 缺席自动回退 prio 1 手机热点且无物理喇叭",
+    )
+
+    # ── 4. KEY1 短按与 2.0s 长按安全关机 L4_OFF ──
+    res_short = twin.inject_input({"type": "key1", "action": "press", "hold_ms": 120})
+    check(res_short["gesture"] == "SINGLE" and twin.pmic["power_state"] == "L0_FULL",
+          "KEY1 120ms 短按识别为 SINGLE 且不误关机")
+
+    res_off = twin.inject_input({"type": "key1", "action": "press", "hold_ms": 2000})
+    with Image.open(io.BytesIO(twin.get_frame_png())) as off_im:
+        off_center_px = off_im.getpixel((205, 250))
+    check(
+        res_off["gesture"] == "SHUTDOWN_L4"
+        and twin.pmic["power_state"] == "L4_OFF"
+        and twin.pmic["bus_release_safe"] is True
+        and twin.pmic["rails"]["PICO_PWR"] is False
+        and off_center_px == (0, 0, 0),
+        "KEY1 2.0s 触发安全关机 L4_OFF（跨域引脚先浮空后断轨，屏全黑）",
+    )
+
+    # 重新上电验证 IMU 门控 + 摇晃骰子 + 1.2s 锁存清除
+    twin.inject_input({"type": "power_on"})
+    check(twin.imu["sample_hz"] == 1 and twin.imu["imu_fast"] is False,
+          "未加载技能时 IMU 默认 1Hz 低功耗")
+
+    twin.load_skill(DEMO_DICE_SKILL)
+    check(twin.imu["sample_hz"] == 20 and twin.imu["imu_fast"] is True,
+          "加载技能后 IMU 自动开启 20Hz 按需高速模式")
+
+    png_before = twin.get_frame_png()
+    shake_res = twin.inject_input({"type": "shake"})
+    png_after = twin.get_frame_png()
+    dice_after = twin.skill["state"]["dice"]
+    check(
+        shake_res["ok"] and twin.imu["shaking"] is True
+        and 1 <= dice_after <= 6
+        and twin.skill["state"]["rolls"] == 1
+        and len(twin.motor["events"]) >= 1
+        and png_before != png_after,
+        "摇晃触发骰子 (%d) + DLDO1 马达事件 + 410x502 PNG 画面真实改变" % dice_after,
+    )
+
+    twin.step(1300)
+    check(twin.imu["shaking"] is False and twin.motor["active"] is False,
+          "推进 step(1300ms) 后 IMU shaking 1.2s 锁存与马达自动释放")
+
+    # ── 5. HTTP REST API 全 7 路由端到端验证 ──
+    httpd, _ = create_twin_server(host="127.0.0.1", port=0)
+    base_url = "http://127.0.0.1:%d" % httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        st, _, raw = http_req(base_url, "POST", "/v1/twin/session", {"seed": 42})
+        sess = json.loads(raw.decode("utf-8"))
+        sid = sess.get("session_id", "")
+        check(st == 201 and sid.startswith("twin_"), "POST /v1/twin/session 创建会话成功 (%s)" % sid)
+
+        st_l, _, raw_l = http_req(base_url, "POST", "/v1/twin/%s/load_skill" % sid, {"skill": DEMO_DICE_SKILL})
+        check(st_l == 200 and json.loads(raw_l.decode("utf-8"))["imu_fast"] is True,
+              "POST /v1/twin/{id}/load_skill 加载 DSL 2.0 技能成功")
+
+        st_f0, _, png0 = http_req(base_url, "GET", "/v1/twin/%s/frame.png" % sid)
+
+        st_s, _, raw_s = http_req(base_url, "POST", "/v1/twin/%s/sensors" % sid, {
+            "fix": True, "lat": 30.00090, "lon": 120.00192, "calibrate_floor": 1, "raw_pressure": 0,
+        })
+        rs = json.loads(raw_s.decode("utf-8"))
+        check(st_s == 200 and rs["results"].get("baro_guarded") is True and "教学楼A" in rs["place"],
+              "POST /v1/twin/{id}/sensors 校园围栏 + rawP==0 守卫生效")
+
+        st_i, _, raw_i = http_req(base_url, "POST", "/v1/twin/%s/input" % sid, {"type": "shake"})
+        check(st_i == 200 and json.loads(raw_i.decode("utf-8"))["shaking"] is True,
+              "POST /v1/twin/{id}/input 摇晃触发成功")
+
+        st_st, _, _ = http_req(base_url, "POST", "/v1/twin/%s/step" % sid, {"dt_ms": 200})
+        st_f1, hdr_f1, png1 = http_req(base_url, "GET", "/v1/twin/%s/frame.png" % sid)
+        img_ok = False
+        if st_f0 == 200 and st_f1 == 200 and hdr_f1.get("Content-Type") == "image/png":
+            with Image.open(io.BytesIO(png0)) as im0, Image.open(io.BytesIO(png1)) as im1:
+                img_ok = (
+                    im0.size == (410, 502)
+                    and im1.size == (410, 502)
+                    and im1.getpixel((0, 0)) == (0, 0, 0)
+                    and im1.getpixel((409, 501)) == (0, 0, 0)
+                    and list(im0.getdata()) != list(im1.getdata())
+                )
+        check(st_st == 200 and img_ok,
+              "POST /step + GET /frame.png 输出真实 410x502 R=112 PNG 且帧内容改变")
+
+        st_ins, _, raw_ins = http_req(base_url, "GET", "/v1/twin/%s/inspect" % sid)
+        ins = json.loads(raw_ins.decode("utf-8"))["state"]
+        crit = ins.get("visual_critique") or {}
+        check(
+            st_ins == 200 and crit.get("passed") is True and crit.get("score", 0) >= 85
+            and ins["security_violations"] == [],
+            "GET /v1/twin/{id}/inspect 返回完整状态且视觉验收 PASS (score=%s)" % crit.get("score"),
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # ── 6. twin_cli.py 命令行离线导出冒烟 ──
+    with tempfile.TemporaryDirectory() as tmpd:
+        cli_png = os.path.join(tmpd, "cli_out.png")
+        proc = subprocess.run(
+            [sys.executable, os.path.join(CUR_DIR, "twin_cli.py"), "--demo", "--shake", "--out-png", cli_png],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        cli_ok = proc.returncode == 0 and os.path.isfile(cli_png) and os.path.getsize(cli_png) > 1000
+        check(cli_ok, "twin_cli.py --demo --shake --out-png 离线导出 PNG 成功")
+
+    print("========================================")
+    print("  总计: %d 通过 / %d 失败" % (passed, failed))
+    print("========================================")
+    sys.exit(0 if failed == 0 else 1)
+
+
+if __name__ == "__main__":
+    main()

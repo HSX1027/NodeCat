@@ -1,0 +1,73 @@
+# CyberPet Open-Source Release .gitignore (.gitignore_oss)
+# 建议开源建库时重命名为仓库根目录的 `.gitignore`
+
+# === 1. 构建产物与缓存 ===
+build/
+build_*/
+cmake-build-*/
+_host_out/
+out/
+.pio/
+managed_components/
+__pycache__/
+*.py[cod]
+*.o
+*.a
+*.elf
+*.bin
+!02_firmware/S3/tests/data/not_audio.bin
+*.map
+*.exe
+*.dll
+*.so
+*.dylib
+*.uf2
+*.hex
+
+# === 2. ESP-IDF 本地配置与生成文件 ===
+# 仅跟踪 sdkconfig.defaults，忽略含本机工具链状态与敏感覆盖的 sdkconfig
+sdkconfig
+sdkconfig.old
+flasher_args.json
+compile_commands.json
+
+# === 3. 个人运行记录、硬件工程（独立托管 OSHWHub）与草稿 ===
+00_charter/
+01_hardware/
+02_simulation/
+04_docs/
+05_index/
+05_runs/
+50_rescue/
+AGENTS.md
+02_firmware/bringup/
+02_firmware/v2/
+
+# === 4. 运行期数据库、本地凭据与私钥 ===
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+friends.json
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*secrets*.json
+*credentials*.json
+
+# === 5. 测试/工具临时输出与下载缓存 ===
+02_firmware/S3/tests/data/*.mp3
+03_tools/font_gen/cache/
+03_tools/ui_preview/out/
+03_tools/loc_relay_server/portal.db*
+03_tools/loc_relay_server/friends.json
+*.ppm
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

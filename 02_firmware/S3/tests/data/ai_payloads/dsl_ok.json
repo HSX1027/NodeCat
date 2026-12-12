@@ -1,0 +1,12 @@
+{
+  "format": "cpet-dsl",
+  "version": 2,
+  "name": "blink_on_key",
+  "strings": ["按键来了"],
+  "code": [
+    { "op": "text", "s": "按键来了" },
+    { "op": "led_flash", "color": [255, 0, 0], "count": 3, "period": 150 },
+    { "op": "beep", "freq": 880, "dur": 200 },
+    { "op": "out" }
+  ]
+}

@@ -1,0 +1,46 @@
+# Cyber-Pet S3 MainBrain partition table (rev A3, ESP-IDF)
+#
+# Flash: U134 = W25Q256JV = 256 Mbit = 32 MB (0x2000000). Not 256 MB.
+#
+# Layout rationale:
+#   - Screen 410x502 RGB565 framebuffer = 410*502*2 = 411,640 B (~402 KB)
+#     Double buffering ~804 KB -> goes to PSRAM (on-chip 8MB Octal), not Flash.
+#   - OTA A/B slots reserved, 4MB each.
+#   - Low 16 MB holds everything that is read through the flash cache (mmap):
+#     the read-only knowledge base, the CJK font, the pinyin dictionary and
+#     the built-in assets. These are generated on the PC and flashed with the
+#     firmware.
+#   - High 16 MB (0x1000000..0x2000000) is ONE writable volume for the AI:
+#     programs and all their versions, per-program data, build records, the
+#     lessons log, the cat's memories and dream diary. It is mounted as a
+#     second LittleFS at /ailib and is formatted on first boot, so nothing is
+#     ever flashed there.
+#
+# 32-bit addressing: bootloader and app are built with
+# CONFIG_BOOTLOADER_FLASH_32BIT_ADDR=y. Reading and writing above 16 MB goes
+# through the partition API. mmap above 16 MB would need an experimental
+# option, so nothing that needs mmap is placed there.
+# NOT yet verified on hardware: test L1.flash32 must pass before relying on it.
+#
+# Partitions that are mmapped (font/dict/assets/ai_kb) are 64 KB aligned.
+#
+# FIRST FLASH AFTER THIS CHANGE MUST ERASE THE WHOLE CHIP (idf.py erase-flash):
+# the old table put cpet_ai at 0xA20000 and nothing else after coredump.
+#
+# NOTE: keep this file ASCII-only. ESP-IDF's partition_table generator reads it
+#       with the platform default encoding (GBK on zh-CN Windows), so non-ASCII
+#       comments here break the build with UnicodeDecodeError.
+#
+# Name,     Type, SubType,  Offset,    Size,      Flags
+nvs,        data, nvs,      0x9000,    0x6000,
+otadata,    data, ota,      0xF000,    0x2000,
+phy_init,   data, phy,      0x11000,   0x1000,
+ota_0,      app,  ota_0,    0x20000,   0x400000,
+ota_1,      app,  ota_1,    0x420000,  0x400000,
+littlefs,   data, spiffs,   0x820000,  0x200000,
+ai_kb,      data, 0x40,     0xA20000,  0x200000,
+coredump,   data, coredump, 0xC20000,  0x10000,
+font,       data, 0x41,     0xC30000,  0x2C0000,
+dict,       data, 0x42,     0xEF0000,  0x40000,
+assets,     data, 0x43,     0xF30000,  0xD0000,
+ai_lib,     data, spiffs,   0x1000000, 0x1000000,

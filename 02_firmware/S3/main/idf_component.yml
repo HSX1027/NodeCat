@@ -1,0 +1,20 @@
+dependencies:
+  idf: ">=5.4.0"
+  espressif/esp_lcd_co5300:
+    version: "*"
+    override_path: "../managed_components/espressif__esp_lcd_co5300"
+  espressif/cmake_utilities:
+    version: "*"
+    override_path: "../managed_components/espressif__cmake_utilities"
+  bblanchon/arduinojson:
+    version: "^7.4.2"
+    override_path: "../managed_components/bblanchon__arduinojson"
+  joltwallet/littlefs:
+    version: "^1.16.0"
+    override_path: "../managed_components/joltwallet__littlefs"
+  espressif/esp_tinyusb:
+    version: "*"
+    override_path: "../../bringup/bringup_s3_v55/managed_components/espressif__esp_tinyusb"
+  espressif/tinyusb:
+    version: "*"
+    override_path: "../../bringup/bringup_s3_v55/managed_components/espressif__tinyusb"

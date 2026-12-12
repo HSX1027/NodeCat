@@ -1,0 +1,1001 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#090d16" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>CyberPet · 远程窗口</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <style>
+    :root {
+      --bg: #090d16;
+      --bg-elev: #101727;
+      --bg-card: #131c30;
+      --border: rgba(34, 211, 238, 0.16);
+      --border-soft: rgba(255, 255, 255, 0.08);
+      --cyan: #22d3ee;
+      --cyan-dim: rgba(34, 211, 238, 0.14);
+      --cream: #fde68a;
+      --cream-bg: rgba(253, 230, 138, 0.09);
+      --cream-border: rgba(253, 230, 138, 0.25);
+      --auto-accent: #fbbf24;
+      --auto-bg: rgba(251, 191, 36, 0.10);
+      --auto-border: rgba(251, 191, 36, 0.32);
+      --green: #34d399;
+      --muted: #8b9bb4;
+      --text: #e6edf7;
+      --danger: #fb7185;
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      overscroll-behavior: none;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      max-width: 680px;
+      margin: 0 auto;
+      background: radial-gradient(circle at 85% -10%, rgba(34, 211, 238, 0.08), transparent 45%),
+                  radial-gradient(circle at 10% 25%, rgba(253, 230, 138, 0.05), transparent 40%),
+                  var(--bg);
+    }
+
+    /* ── 顶部本体状态卡 ── */
+    .body-header {
+      padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+      background: rgba(16, 23, 39, 0.92);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .header-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .pet-id-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .avatar {
+      width: 38px;
+      height: 38px;
+      border-radius: 12px;
+      background: var(--bg-card);
+      border: 1px solid var(--cream-border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .avatar img { width: 28px; height: 28px; }
+
+    .pet-title-box { min-width: 0; }
+    .pet-name-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .pet-name {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--cream);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .device-chip {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: rgba(255, 255, 255, 0.05);
+      padding: 1px 6px;
+      border-radius: 6px;
+    }
+
+    .presence-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      margin-top: 3px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      max-width: 100%;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .presence-badge.idle {
+      color: var(--green);
+      background: rgba(52, 211, 153, 0.12);
+      border: 1px solid rgba(52, 211, 153, 0.3);
+    }
+
+    .presence-badge.dj {
+      color: var(--auto-accent);
+      background: var(--auto-bg);
+      border: 1px solid var(--auto-border);
+    }
+
+    .presence-badge.offline {
+      color: var(--muted);
+      background: rgba(139, 155, 180, 0.12);
+      border: 1px solid rgba(139, 155, 180, 0.25);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .btn-pair, .btn-wifi {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--cyan);
+      padding: 7px 11px;
+      border-radius: 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .btn-wifi {
+      border-color: var(--cream-border);
+      color: var(--cream);
+    }
+
+    .btn-pair:active, .btn-wifi:active { transform: scale(0.97); }
+
+    .telemetry-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 9px;
+    }
+
+    .pill {
+      font-size: 11.5px;
+      color: #c8d6ea;
+      background: rgba(255, 255, 255, 0.045);
+      border: 1px solid var(--border-soft);
+      padding: 3px 8px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .body-notice {
+      margin-top: 8px;
+      padding: 6px 10px;
+      border-radius: 9px;
+      background: linear-gradient(90deg, rgba(34, 211, 238, 0.09), rgba(253, 230, 138, 0.08));
+      border: 1px solid rgba(253, 230, 138, 0.2);
+      font-size: 11.5px;
+      color: var(--cream);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* ── 对话区 ── */
+    .chat-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      scroll-behavior: smooth;
+    }
+
+    .empty-state {
+      margin: auto;
+      text-align: center;
+      max-width: 310px;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.65;
+      padding: 24px 16px;
+      border-radius: 16px;
+      background: rgba(19, 28, 48, 0.55);
+      border: 1px dashed var(--border);
+    }
+
+    .empty-state strong { color: var(--cream); display: block; font-size: 15px; margin-bottom: 6px; }
+
+    .msg-row {
+      display: flex;
+      flex-direction: column;
+      max-width: 84%;
+      animation: fadeUp 0.16s ease-out;
+    }
+
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .msg-row.user { align-self: flex-end; align-items: flex-end; }
+    .msg-row.cat, .msg-row.auto { align-self: flex-start; align-items: flex-start; }
+
+    .msg-meta {
+      font-size: 11px;
+      color: var(--muted);
+      margin: 0 4px 3px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .auto-tag {
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--auto-accent);
+      background: var(--auto-bg);
+      border: 1px solid var(--auto-border);
+      padding: 0 5px;
+      border-radius: 4px;
+    }
+
+    .bubble {
+      padding: 10px 13px;
+      border-radius: 15px;
+      font-size: 14.5px;
+      line-height: 1.55;
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+
+    .msg-row.user .bubble {
+      background: linear-gradient(135deg, rgba(34, 211, 238, 0.22), rgba(14, 116, 144, 0.28));
+      border: 1px solid rgba(34, 211, 238, 0.35);
+      border-bottom-right-radius: 4px;
+      color: #f0faff;
+    }
+
+    .msg-row.cat .bubble {
+      background: var(--bg-card);
+      border: 1px solid var(--cream-border);
+      border-bottom-left-radius: 4px;
+      color: #fef9e7;
+    }
+
+    .msg-row.auto .bubble {
+      background: linear-gradient(135deg, rgba(251, 191, 36, 0.11), rgba(19, 28, 48, 0.92));
+      border: 1px solid var(--auto-border);
+      border-bottom-left-radius: 4px;
+      color: #fde68a;
+    }
+
+    .ack-note {
+      font-size: 10.5px;
+      color: var(--muted);
+      margin: 3px 4px 0;
+    }
+
+    /* ── 底部输入栏 ── */
+    .composer-wrap {
+      padding: 9px 12px calc(10px + env(safe-area-inset-bottom));
+      background: rgba(16, 23, 39, 0.95);
+      border-top: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .composer {
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 6px 6px 6px 12px;
+    }
+
+    .composer:focus-within {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.14);
+    }
+
+    .composer textarea {
+      flex: 1;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--text);
+      font-size: 15px;
+      line-height: 1.4;
+      resize: none;
+      max-height: 110px;
+      padding: 5px 0;
+      font-family: inherit;
+    }
+
+    .composer textarea::placeholder { color: #64748b; }
+
+    .btn-send {
+      border: none;
+      background: linear-gradient(135deg, #22d3ee, #06b6d4);
+      color: #062129;
+      font-weight: 700;
+      font-size: 14px;
+      padding: 8px 15px;
+      border-radius: 10px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .btn-send:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+
+    /* ── 配对弹窗 ── */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 15, 0.78);
+      backdrop-filter: blur(6px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      z-index: 50;
+    }
+
+    .modal-backdrop.open { display: flex; }
+
+    .modal {
+      width: 100%;
+      max-width: 390px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 20px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+
+    .modal h2 {
+      margin: 0 0 6px;
+      font-size: 18px;
+      color: var(--cream);
+    }
+
+    .modal p {
+      margin: 0 0 14px;
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: var(--muted);
+    }
+
+    .field { margin-bottom: 12px; }
+    .field label {
+      display: block;
+      font-size: 12px;
+      color: #b7c5da;
+      margin-bottom: 5px;
+    }
+
+    .field input, .field select {
+      width: 100%;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      color: var(--text);
+      font-size: 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      outline: none;
+    }
+
+    .field select {
+      font-family: inherit;
+      appearance: none;
+    }
+
+    .field input:focus, .field select:focus { border-color: var(--cyan); }
+
+    .pass-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .pass-wrap input { flex: 1; min-width: 0; }
+
+    .btn-eye {
+      background: var(--bg-card);
+      border: 1px solid var(--border-soft);
+      color: var(--muted);
+      border-radius: 10px;
+      padding: 10px 11px;
+      font-size: 12px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .btn-eye:hover { color: var(--text); }
+
+    .modal-err {
+      color: var(--danger);
+      font-size: 12px;
+      min-height: 18px;
+      margin-bottom: 8px;
+    }
+
+    .modal-actions {
+      display: flex;
+      gap: 8px;
+      justify-content: flex-end;
+    }
+
+    .btn-ghost {
+      background: transparent;
+      border: 1px solid var(--border-soft);
+      color: var(--muted);
+      padding: 9px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #22d3ee, #06b6d4);
+      border: none;
+      color: #052028;
+      font-weight: 700;
+      padding: 9px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="body-header">
+      <div class="header-top">
+        <div class="pet-id-wrap">
+          <div class="avatar"><img src="/icon.svg" alt="CyberPet" /></div>
+          <div class="pet-title-box">
+            <div class="pet-name-row">
+              <span class="pet-name" id="petName">CyberPet</span>
+              <span class="device-chip" id="deviceChip">未绑定</span>
+            </div>
+            <div class="presence-badge offline" id="presenceBadge">
+              <span class="dot"></span>
+              <span id="presenceText">等待绑定设备</span>
+            </div>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button class="btn-wifi" id="openWifiBtn" type="button">配网</button>
+          <button class="btn-pair" id="openPairBtn" type="button">配对 / 切换</button>
+        </div>
+      </div>
+
+      <div class="telemetry-strip">
+        <span class="pill" id="pillPlace">📍 位置: 未上报</span>
+        <span class="pill" id="pillMood">🐱 心情: --</span>
+        <span class="pill" id="pillBatt">🔋 电量: --</span>
+        <span class="pill" id="pillSeen">🕒 心跳: --</span>
+      </div>
+
+      <div class="body-notice">
+        <span>🐾 撸猫 / 喂食请到板子屏幕上</span>
+        <span style="color: var(--cyan); font-weight: 600;">手机仅作远程沟通窗口</span>
+      </div>
+    </header>
+
+    <main class="chat-scroll" id="chatFeed">
+      <div class="empty-state" id="emptyState">
+        <strong>还没有聊天记录</strong>
+        先点右上角「配对 / 切换」绑定你的 CyberPet 板子。绑定后，无论板子待机、正在蓝牙放歌打碟还是离线休眠，你都可以在这里和它保持联系。
+      </div>
+    </main>
+
+    <footer class="composer-wrap">
+      <div class="composer">
+        <textarea id="msgInput" rows="1" placeholder="和住在板子里的猫聊点什么…" maxlength="1000"></textarea>
+        <button class="btn-send" id="sendBtn" type="button">发送</button>
+      </div>
+    </footer>
+  </div>
+
+  <div class="modal-backdrop" id="pairModal">
+    <div class="modal">
+      <h2>绑定 CyberPet 本体</h2>
+      <p>输入板子屏幕上显示的设备 ID 与 6 位配对码（配对成功后将保存在本机浏览器）。</p>
+      <div class="field">
+        <label for="inputDeviceId">设备 ID（如 CP-A1B2C3D4E5F6）</label>
+        <input id="inputDeviceId" type="text" placeholder="CP-..." autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="inputPairCode">6 位配对码</label>
+        <input id="inputPairCode" type="text" inputmode="numeric" placeholder="6位数字" maxlength="10" autocomplete="off" />
+      </div>
+      <div class="modal-err" id="pairErr"></div>
+      <div class="modal-actions">
+        <button class="btn-ghost" id="unbindBtn" type="button" style="margin-right:auto;color:#fb7185;">解绑</button>
+        <button class="btn-ghost" id="closePairBtn" type="button">取消</button>
+        <button class="btn-primary" id="confirmPairBtn" type="button">确认绑定</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="wifiModal">
+    <div class="modal">
+      <h2>远程 Wi-Fi 配网</h2>
+      <p>发送给板子上的 Pet AI 自动配置联网；密码不会在聊天记录中明文回显。</p>
+      <div class="field">
+        <label for="wifiSsid">Wi-Fi 名称 (SSID)</label>
+        <input id="wifiSsid" type="text" placeholder="例如 Campus-Open 或 手机热点名" maxlength="32" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="wifiPass">密码（开放网络可留空）</label>
+        <div class="pass-wrap">
+          <input id="wifiPass" type="password" placeholder="无密码请留空" maxlength="64" autocomplete="new-password" />
+          <button class="btn-eye" id="toggleWifiPassBtn" type="button">显示</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="wifiPrioSelect">网络优先级（数值越小越优先）</label>
+        <select id="wifiPrioSelect">
+          <option value="0">学校网（优先级 0）</option>
+          <option value="1">手机热点（优先级 1）</option>
+          <option value="2">家中 Wi-Fi（优先级 2）</option>
+          <option value="3">自定义（优先级 3）</option>
+        </select>
+      </div>
+      <div class="modal-err" id="wifiErr"></div>
+      <div class="modal-actions">
+        <button class="btn-ghost" id="closeWifiBtn" type="button">取消</button>
+        <button class="btn-primary" id="confirmWifiBtn" type="button">发送配网</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const STORAGE_TOKEN = "cpet_portal_token";
+      const STORAGE_DID = "cpet_portal_device_id";
+
+      let portalToken = localStorage.getItem(STORAGE_TOKEN) || "";
+      let deviceId = localStorage.getItem(STORAGE_DID) || "";
+      let lastMsgId = 0;
+      const renderedIds = new Set();
+      let pollTimer = null;
+      let stateCounter = 0;
+
+      const el = {
+        petName: document.getElementById("petName"),
+        deviceChip: document.getElementById("deviceChip"),
+        presenceBadge: document.getElementById("presenceBadge"),
+        presenceText: document.getElementById("presenceText"),
+        pillPlace: document.getElementById("pillPlace"),
+        pillMood: document.getElementById("pillMood"),
+        pillBatt: document.getElementById("pillBatt"),
+        pillSeen: document.getElementById("pillSeen"),
+        chatFeed: document.getElementById("chatFeed"),
+        emptyState: document.getElementById("emptyState"),
+        msgInput: document.getElementById("msgInput"),
+        sendBtn: document.getElementById("sendBtn"),
+        openPairBtn: document.getElementById("openPairBtn"),
+        pairModal: document.getElementById("pairModal"),
+        inputDeviceId: document.getElementById("inputDeviceId"),
+        inputPairCode: document.getElementById("inputPairCode"),
+        pairErr: document.getElementById("pairErr"),
+        closePairBtn: document.getElementById("closePairBtn"),
+        confirmPairBtn: document.getElementById("confirmPairBtn"),
+        unbindBtn: document.getElementById("unbindBtn"),
+        openWifiBtn: document.getElementById("openWifiBtn"),
+        wifiModal: document.getElementById("wifiModal"),
+        wifiSsid: document.getElementById("wifiSsid"),
+        wifiPass: document.getElementById("wifiPass"),
+        toggleWifiPassBtn: document.getElementById("toggleWifiPassBtn"),
+        wifiPrioSelect: document.getElementById("wifiPrioSelect"),
+        wifiErr: document.getElementById("wifiErr"),
+        closeWifiBtn: document.getElementById("closeWifiBtn"),
+        confirmWifiBtn: document.getElementById("confirmWifiBtn"),
+      };
+
+      function fmtTime(tsSec) {
+        if (!tsSec) return "";
+        const d = new Date(tsSec * 1000);
+        const hh = String(d.getHours()).padStart(2, "0");
+        const mm = String(d.getMinutes()).padStart(2, "0");
+        return hh + ":" + mm;
+      }
+
+      function fmtAgo(sec) {
+        if (sec === null || sec === undefined || sec < 0) return "--";
+        if (sec < 60) return sec + "秒前";
+        if (sec < 3600) return Math.floor(sec / 60) + "分钟前";
+        return Math.floor(sec / 3600) + "小时前";
+      }
+
+      function renderState(st) {
+        el.petName.textContent = st.pet_name || "CyberPet";
+        el.deviceChip.textContent = st.device_id || deviceId || "未绑定";
+
+        el.presenceBadge.classList.remove("idle", "dj", "offline");
+        if (st.presence === "IDLE") {
+          el.presenceBadge.classList.add("idle");
+          el.presenceText.textContent = "在线待机";
+        } else if (st.presence === "DJ_BUSY") {
+          el.presenceBadge.classList.add("dj");
+          const tr = st.track_title ? "《" + st.track_title + "》" : "音乐播放中";
+          el.presenceText.textContent = "正在打碟: " + tr;
+        } else {
+          el.presenceBadge.classList.add("offline");
+          el.presenceText.textContent = "本体离线";
+        }
+
+        el.pillPlace.textContent = "📍 位置: " + (st.place_label || "校内未标注");
+        el.pillMood.textContent = "🐱 心情: " + (st.mood || "未知");
+        el.pillBatt.textContent = "🔋 电量: " + (st.batt >= 0 ? st.batt + "%" : "--");
+        el.pillSeen.textContent = "🕒 心跳: " + (st.last_seen_ts > 0 ? fmtAgo(st.last_seen_ago_sec) : "从未上报");
+      }
+
+      function appendMessage(msg) {
+        if (!msg || renderedIds.has(msg.id)) return;
+        renderedIds.add(msg.id);
+        if (msg.id > lastMsgId) lastMsgId = msg.id;
+
+        if (el.emptyState) {
+          el.emptyState.style.display = "none";
+        }
+
+        const row = document.createElement("div");
+        const role = msg.sender === "user" ? "user" : (msg.sender === "auto" ? "auto" : "cat");
+        row.className = "msg-row " + role;
+        row.dataset.msgId = String(msg.id);
+
+        const meta = document.createElement("div");
+        meta.className = "msg-meta";
+        if (role === "user") {
+          meta.textContent = "你 · " + fmtTime(msg.created_ts);
+        } else if (role === "auto") {
+          const tag = document.createElement("span");
+          tag.className = "auto-tag";
+          tag.textContent = "自动回复";
+          const tm = document.createElement("span");
+          tm.textContent = (el.petName.textContent || "猫") + " · " + fmtTime(msg.created_ts);
+          meta.appendChild(tag);
+          meta.appendChild(tm);
+        } else {
+          meta.textContent = "🐱 " + (el.petName.textContent || "猫") + " · " + fmtTime(msg.created_ts);
+        }
+
+        const bubble = document.createElement("div");
+        bubble.className = "bubble";
+        bubble.textContent = msg.display_content || maskWifiDisplayFallback(msg.content || "");
+
+        row.appendChild(meta);
+        row.appendChild(bubble);
+
+        if (role === "user" && msg.acked_by_board === 0) {
+          const note = document.createElement("div");
+          note.className = "ack-note";
+          note.textContent = "已存入同步队列，等待本体接收";
+          row.appendChild(note);
+        }
+
+        el.chatFeed.appendChild(row);
+        el.chatFeed.scrollTop = el.chatFeed.scrollHeight;
+      }
+
+      function clearFeed() {
+        renderedIds.clear();
+        lastMsgId = 0;
+        const rows = el.chatFeed.querySelectorAll(".msg-row");
+        rows.forEach((r) => r.remove());
+        if (el.emptyState) el.emptyState.style.display = "block";
+      }
+
+      async function apiFetch(url, opts) {
+        const headers = Object.assign({}, (opts && opts.headers) || {});
+        if (portalToken) {
+          headers["Authorization"] = "Bearer " + portalToken;
+        }
+        const res = await fetch(url, Object.assign({}, opts, { headers }));
+        const data = await res.json().catch(() => ({ ok: false, error: "bad_json" }));
+        return { status: res.status, data };
+      }
+
+      async function refreshState() {
+        if (!portalToken) return;
+        const r = await apiFetch("/v1/portal/mobile/state");
+        if (r.status === 401) {
+          handleUnauthorized();
+          return;
+        }
+        if (r.status === 200 && r.data.ok) {
+          renderState(r.data);
+        }
+      }
+
+      async function pollMessages() {
+        if (!portalToken) return;
+        const r = await apiFetch("/v1/portal/mobile/messages?after_id=" + lastMsgId + "&limit=100");
+        if (r.status === 401) {
+          handleUnauthorized();
+          return;
+        }
+        if (r.status === 200 && r.data.ok && Array.isArray(r.data.messages)) {
+          for (const m of r.data.messages) {
+            appendMessage(m);
+          }
+        }
+      }
+
+      function handleUnauthorized() {
+        portalToken = "";
+        localStorage.removeItem(STORAGE_TOKEN);
+        el.presenceBadge.classList.remove("idle", "dj");
+        el.presenceBadge.classList.add("offline");
+        el.presenceText.textContent = "授权已失效，请重新配对";
+        openPairModal();
+      }
+
+      function startPolling() {
+        if (pollTimer) clearInterval(pollTimer);
+        pollTimer = setInterval(async () => {
+          if (document.visibilityState === "hidden" || !portalToken) return;
+          await pollMessages();
+          stateCounter = (stateCounter + 1) % 2;
+          if (stateCounter === 0) {
+            await refreshState();
+          }
+        }, 2000);
+      }
+
+      function maskWifiDisplayFallback(text) {
+        if (!text || !/^\s*\/wifi_add(?:\s|$)/i.test(text)) return text;
+        const mSsid = text.match(/\bssid=(?:"((?:\\.|[^"])*)"|'((?:\\.|[^'])*)'|(\S+))/i);
+        const ssid = mSsid ? (mSsid[1] || mSsid[2] || mSsid[3] || "").replace(/\\(.)/g, "$1") : "";
+        return ssid ? ("📶 发送 Wi-Fi 配置：" + ssid + "（密码已隐藏）") : "📶 发送 Wi-Fi 配置（密码已隐藏）";
+      }
+
+      function formatWifiArg(val) {
+        if (!val) return "";
+        if (/[\s"'\\]/.test(val)) {
+          return '"' + val.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+        }
+        return val;
+      }
+
+      async function postPortalMessage(text) {
+        const r = await apiFetch("/v1/portal/mobile/send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: text }),
+        });
+        if (r.status === 401) {
+          handleUnauthorized();
+          return { ok: false, unauth: true, r };
+        }
+        if (r.status === 200 && r.data.ok) {
+          if (r.data.user_message) appendMessage(r.data.user_message);
+          if (r.data.auto_reply) appendMessage(r.data.auto_reply);
+          await refreshState();
+          return { ok: true, r };
+        }
+        return { ok: false, r };
+      }
+
+      async function sendMessage() {
+        const text = (el.msgInput.value || "").trim();
+        if (!text) return;
+        if (!portalToken) {
+          openPairModal();
+          return;
+        }
+        el.sendBtn.disabled = true;
+        try {
+          const res = await postPortalMessage(text);
+          if (res.ok) {
+            el.msgInput.value = "";
+            el.msgInput.style.height = "auto";
+          }
+        } finally {
+          el.sendBtn.disabled = false;
+          el.msgInput.focus();
+        }
+      }
+
+      function openWifiModal() {
+        if (!portalToken) {
+          openPairModal();
+          return;
+        }
+        el.wifiErr.textContent = "";
+        el.wifiPass.value = "";
+        el.wifiPass.type = "password";
+        el.toggleWifiPassBtn.textContent = "显示";
+        el.wifiModal.classList.add("open");
+        setTimeout(() => el.wifiSsid.focus(), 40);
+      }
+
+      function closeWifiModal() {
+        el.wifiPass.value = "";
+        el.wifiPass.type = "password";
+        el.toggleWifiPassBtn.textContent = "显示";
+        el.wifiModal.classList.remove("open");
+      }
+
+      async function sendWifiConfig() {
+        const ssid = (el.wifiSsid.value || "").replace(/[\r\n]+/g, " ").trim();
+        const pass = (el.wifiPass.value || "").replace(/[\r\n]+/g, "");
+        el.wifiErr.textContent = "";
+        if (!ssid) {
+          el.wifiErr.textContent = "请输入 Wi-Fi 名称 (SSID)";
+          return;
+        }
+        const prio = el.wifiPrioSelect.value || "0";
+
+        const cmd = "/wifi_add ssid=" + formatWifiArg(ssid) +
+          " pass=" + formatWifiArg(pass) +
+          " prio=" + prio;
+        el.confirmWifiBtn.disabled = true;
+        try {
+          const res = await postPortalMessage(cmd);
+          if (res.unauth) {
+            closeWifiModal();
+            return;
+          }
+          if (!res.ok) {
+            el.wifiErr.textContent = "发送失败: " + ((res.r && res.r.data && res.r.data.error) || (res.r && res.r.status) || "未知错误");
+            return;
+          }
+          el.wifiSsid.value = "";
+          closeWifiModal();
+        } finally {
+          el.confirmWifiBtn.disabled = false;
+        }
+      }
+
+      function openPairModal() {
+        el.pairErr.textContent = "";
+        el.inputDeviceId.value = deviceId || "";
+        el.pairModal.classList.add("open");
+      }
+
+      function closePairModal() {
+        el.pairModal.classList.remove("open");
+      }
+
+      async function doPair() {
+        const did = (el.inputDeviceId.value || "").trim();
+        const code = (el.inputPairCode.value || "").trim();
+        el.pairErr.textContent = "";
+        if (!did || !code) {
+          el.pairErr.textContent = "请填写设备 ID 和 6 位配对码";
+          return;
+        }
+        el.confirmPairBtn.disabled = true;
+        try {
+          const r = await fetch("/v1/portal/mobile/pair", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ device_id: did, pair_code: code }),
+          });
+          const data = await r.json().catch(() => ({ ok: false }));
+          if (!r.ok || !data.ok) {
+            const map = {
+              device_not_found: "未找到该设备，请先让板子上报一次",
+              pair_code_mismatch: "配对码不匹配，请核对板子屏幕",
+              invalid_pair_code: "配对码需为 6 位数字",
+              too_many_attempts: "尝试次数过多，请稍后再试",
+            };
+            el.pairErr.textContent = map[data.error] || ("绑定失败: " + (data.error || r.status));
+            return;
+          }
+          portalToken = data.portal_token;
+          deviceId = data.device_id;
+          localStorage.setItem(STORAGE_TOKEN, portalToken);
+          localStorage.setItem(STORAGE_DID, deviceId);
+          closePairModal();
+          clearFeed();
+          await refreshState();
+          await pollMessages();
+        } finally {
+          el.confirmPairBtn.disabled = false;
+        }
+      }
+
+      el.openPairBtn.addEventListener("click", openPairModal);
+      el.closePairBtn.addEventListener("click", closePairModal);
+      el.confirmPairBtn.addEventListener("click", doPair);
+      el.openWifiBtn.addEventListener("click", openWifiModal);
+      el.closeWifiBtn.addEventListener("click", closeWifiModal);
+      el.confirmWifiBtn.addEventListener("click", sendWifiConfig);
+      el.toggleWifiPassBtn.addEventListener("click", () => {
+        const show = el.wifiPass.type === "password";
+        el.wifiPass.type = show ? "text" : "password";
+        el.toggleWifiPassBtn.textContent = show ? "隐藏" : "显示";
+      });
+      el.unbindBtn.addEventListener("click", () => {
+        portalToken = "";
+        localStorage.removeItem(STORAGE_TOKEN);
+        clearFeed();
+        el.deviceChip.textContent = "未绑定";
+        el.presenceBadge.classList.remove("idle", "dj");
+        el.presenceBadge.classList.add("offline");
+        el.presenceText.textContent = "已解绑设备";
+        closePairModal();
+      });
+
+      el.sendBtn.addEventListener("click", sendMessage);
+      el.msgInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          sendMessage();
+        }
+      });
+      el.msgInput.addEventListener("input", () => {
+        el.msgInput.style.height = "auto";
+        el.msgInput.style.height = Math.min(110, el.msgInput.scrollHeight) + "px";
+      });
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible" && portalToken) {
+          refreshState();
+          pollMessages();
+        }
+      });
+
+      const params = new URLSearchParams(window.location.search);
+      const qDid = params.get("device_id");
+      const qCode = params.get("code");
+      if (qDid) deviceId = qDid.trim();
+      if (qCode) el.inputPairCode.value = qCode.trim();
+
+      if (portalToken) {
+        el.deviceChip.textContent = deviceId || "已绑定";
+        refreshState().then(pollMessages);
+      } else {
+        openPairModal();
+      }
+      startPolling();
+    })();
+  </script>
+</body>
+</html>

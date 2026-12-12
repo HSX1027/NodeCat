@@ -1,0 +1,26 @@
+好的，我按你的需求写了一个小程序。它做三件事：先把页面切到环境页，
+读出当前温度，然后按温度点亮不同颜色。
+
+程序如下：
+
+{
+  "format": "cpet-dsl",
+  "version": 2,
+  "name": "temp_color",
+  "code": [
+    { "op": "page", "id": "env" },
+    { "op": "sensor", "id": "temperature" },
+    { "op": "loadc", "n": 250 },
+    { "op": "lt" },
+    { "op": "jz", "target": "cold" },
+    { "op": "led_set", "color": [255, 64, 0] },
+    { "op": "jmp", "target": "done" },
+    { "op": "label", "id": "cold" },
+    { "op": "led_set", "color": [0, 64, 255] },
+    { "op": "label", "id": "done" },
+    { "op": "out" }
+  ]
+}
+
+说明：温度低于 25.0 度时点亮蓝色，否则橙色。想改阈值就告诉我。
+（注意：上面这段说明里的花括号 {不是 JSON 的一部分}，只是口语里的括号。）
