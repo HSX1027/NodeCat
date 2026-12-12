@@ -10,6 +10,7 @@
                              * static_assert 钉住）。见 v0.8.63 的说明。 */
 #include "app_invoke.h"     /* MIG(ML-0295)：T3→T2 的白名单判定（纯逻辑，不需 HAL） */
 #include "mcp_tool_policy.h"
+#include "utf8_safe.h"
 #include <memory>
 #include <new>
 #include <string.h>
@@ -130,13 +131,14 @@ static bool pack_rgb(JsonArrayConst rgb, int32_t* out) {
 /* ============================================================================
  * 编译: JSON -> 字节码 (两遍: 先收标签, 再发射)
  * ========================================================================== */
-bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, size_t elen) {
+bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, size_t elen) { return compile_mode(json, len, out, MCP_AI_PERM_STANDARD, err, elen); }
+bool SandboxVM::compile_mode(const char* json, size_t len, Program& out, uint8_t ai_perm_mode, char* err, size_t elen) {
   if (err && elen) err[0] = 0;
   memset(&out, 0, sizeof(out));
 
   JsonDocument doc;
   if (deserializeJson(doc, json, len)) {
-    if (err && elen) snprintf(err, elen, "JSON 解析失败"); return false;
+    if (err && elen) { snprintf(err, elen, "JSON 解析失败"); utf8_trim_incomplete_tail(err); } return false;
   }
 
   /* MIG(ML-0303)：`version` 以前**完全没被读**。现在把它当成**上界**检查。
@@ -151,6 +153,7 @@ bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, s
       if (err && elen) {
         snprintf(err, elen, "DSL 版本 %d 高于本固件支持的 %d（请升级固件）",
                  ver, (int)CPET_DSL_VERSION);
+        utf8_trim_incomplete_tail(err);
       }
       return false;
     }
@@ -158,16 +161,16 @@ bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, s
 
   JsonArrayConst code = doc["code"].as<JsonArrayConst>();
   if (code.isNull() || code.size() == 0) {
-    if (err && elen) snprintf(err, elen, "code 缺失"); return false;
+    if (err && elen) { snprintf(err, elen, "code 缺失"); utf8_trim_incomplete_tail(err); } return false;
   }
   if (code.size() > MAX_CODE) {
-    if (err && elen) snprintf(err, elen, "code 超上限(%d)", MAX_CODE); return false;
+    if (err && elen) { snprintf(err, elen, "code 超上限(%d)", MAX_CODE); utf8_trim_incomplete_tail(err); } return false;
   }
 
   const char* name = doc["name"] | "app";
-  strncpy(out.name, name, sizeof(out.name) - 1);
+  cpet_utf8_safe_copy(out.name, sizeof(out.name), name);
   const char* appid = doc["app_id"] | name;
-  strncpy(out.app_id, appid, sizeof(out.app_id) - 1);
+  cpet_utf8_safe_copy(out.app_id, sizeof(out.app_id), appid);
 
   /* --- 符号表 (inputs 先占 regs 0..n-1) ---
    * ===== 生产版修复 MIG(ML-0095) =====
@@ -179,11 +182,11 @@ bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, s
   int sym_count = 0;
   if (doc["inputs"].is<JsonObjectConst>()) {
     for (JsonPairConst kv : doc["inputs"].as<JsonObjectConst>()) {
-      if (sym_count >= REGS) { if (err && elen) snprintf(err, elen, "输入变量过多(%d/%d)", sym_count, REGS); return false; }
-      strncpy(syms[sym_count].n, kv.key().c_str(), sizeof(syms[sym_count].n) - 1);
+      if (sym_count >= REGS) { if (err && elen) { snprintf(err, elen, "输入变量过多(%d/%d)", sym_count, REGS); utf8_trim_incomplete_tail(err); } return false; }
+      cpet_utf8_safe_copy(syms[sym_count].n, sizeof(syms[sym_count].n), kv.key().c_str());
       syms[sym_count].n[sizeof(syms[sym_count].n) - 1] = 0;
       syms[sym_count].r = sym_count;
-      strncpy(out.var_names[sym_count], syms[sym_count].n, sizeof(out.var_names[0]) - 1);
+      cpet_utf8_safe_copy(out.var_names[sym_count], sizeof(out.var_names[0]), syms[sym_count].n);
       out.var_names[sym_count][sizeof(out.var_names[0]) - 1] = 0;
       out.input_defaults[sym_count] = kv.value().is<int>() ? kv.value().as<int>() : 0;
       sym_count++;
@@ -196,7 +199,7 @@ bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, s
   };
   auto add_sym = [&](const char* n) -> int16_t {
     if (sym_count >= REGS) return -1;
-    strncpy(syms[sym_count].n, n, sizeof(syms[sym_count].n) - 1);
+    cpet_utf8_safe_copy(syms[sym_count].n, sizeof(syms[sym_count].n), n);
     syms[sym_count].n[sizeof(syms[sym_count].n) - 1] = 0;
     syms[sym_count].r = (int16_t)sym_count;
     strncpy(out.var_names[sym_count], syms[sym_count].n, sizeof(out.var_names[0]) - 1);
@@ -210,7 +213,7 @@ bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, s
   int str_count = 0;
   auto add_str = [&](const char* s) -> int16_t {
     char norm[STRING_LEN];
-    strncpy(norm, s ? s : "", STRING_LEN - 1);
+    cpet_utf8_safe_copy(norm, STRING_LEN, s ? s : "");
     norm[STRING_LEN - 1] = 0;
     for (int i = 0; i < str_count; ++i) {
       if (strcmp(out.strings[i], norm) == 0) return (int16_t)i;
@@ -222,7 +225,7 @@ bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, s
   if (doc["strings"].is<JsonArrayConst>()) {
     for (JsonVariantConst s : doc["strings"].as<JsonArrayConst>()) {
       if (add_str(s.as<const char*>()) < 0) {
-        if (err && elen) snprintf(err, elen, "strings超上限(%d/%d)", str_count, MAX_STRINGS);
+        if (err && elen) { snprintf(err, elen, "strings超上限(%d/%d)", str_count, MAX_STRINGS); utf8_trim_incomplete_tail(err); }
         return false;
       }
     }
@@ -259,9 +262,9 @@ bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, s
     JsonObjectConst o = v.as<JsonObjectConst>();
     if (strcmp(o["op"] | "", "label") != 0) continue;
     const char* id = o["id"] | "";
-    if (label_count >= MAX_CODE) { if (err && elen) snprintf(err, elen, "标签过多"); return false; }
+    if (label_count >= MAX_CODE) { if (err && elen) { snprintf(err, elen, "标签过多"); utf8_trim_incomplete_tail(err); } return false; }
     memset(labels[label_count].n, 0, sizeof(labels[label_count].n));
-    strncpy(labels[label_count].n, id ? id : "", sizeof(labels[label_count].n) - 1);
+    cpet_utf8_safe_copy(labels[label_count].n, sizeof(labels[label_count].n), id ? id : "");
     labels[label_count].idx = -1;          /* 位置待发射期填写 */
     label_count++;
   }
@@ -283,6 +286,7 @@ bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, s
       va_end(ap);
     }
     err[elen - 1] = 0;
+    utf8_trim_incomplete_tail(err);
   };
   auto emit = [&](Op op, int16_t a, int32_t b) -> bool {
     if (out.code_len >= MAX_CODE) { set_op_err(op_name(op), "code超上限(%d/%d)", (int)out.code_len, MAX_CODE); return false; }
@@ -477,7 +481,7 @@ bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, s
       const char* app = o["app"] | "";
       const char* action = o["action"] | "";
       mcp_policy_verdict_t mpv;
-      if (!mcp_tool_check_app_invoke(app, action, MCP_CALLER_AI, nullptr, 0, &mpv)) {
+      if (!mcp_tool_check_app_invoke_mode(app, action, MCP_CALLER_AI, ai_perm_mode, nullptr, 0, &mpv)) {
         set_op_err("app_invoke", "%s.%s不被允许(%s)",
                    app[0] ? app : "?", action[0] ? action : "?",
                    mpv.reason[0] ? mpv.reason : "MCP policy denied");
@@ -699,12 +703,12 @@ bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, s
     if (o != OP_JMP && o != OP_JZ && o != OP_JNZ && o != OP_CALL) continue;
     const int32_t slot = -(out.code[i].b) - 1;
     if (slot < 0 || slot >= label_count) {
-      if (err && elen) snprintf(err, elen, "跳转偏移占位损坏（第 %d 条）", i);
+      if (err && elen) { snprintf(err, elen, "跳转偏移占位损坏（第 %d 条）", i); utf8_trim_incomplete_tail(err); }
       return false;
     }
     if (labels[slot].idx < 0) {
       /* 名字收过、但发射期从没遇到 ⇒ 数据不一致（正常不会发生）。 */
-      if (err && elen) snprintf(err, elen, "标签 %s 没有落点", labels[slot].n);
+      if (err && elen) { snprintf(err, elen, "标签 %s 没有落点", labels[slot].n); utf8_trim_incomplete_tail(err); }
       return false;
     }
     out.code[i].b = (int32_t)labels[slot].idx - (int32_t)i;   /* 与运行期 `pc += b` 一致 */
@@ -844,12 +848,13 @@ bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, s
         snprintf(err, elen,
                  "循环体净栈效果不是 0（进入 %d，回到 %d）：每圈多/少压值；"
                  "检查 load 后是否有 store/drop", entry, back);
+        utf8_trim_incomplete_tail(err);
       }
     };
 
     std::unique_ptr<int[]> work(new (std::nothrow) int[MAX_CODE]);
     if (!work) {
-      if (err && elen) snprintf(err, elen, "编译器工作缓冲分配失败");
+      if (err && elen) { snprintf(err, elen, "编译器工作缓冲分配失败"); utf8_trim_incomplete_tail(err); }
       return false;
     }
     int wn = 0;
@@ -867,6 +872,7 @@ bool SandboxVM::compile(const char* json, size_t len, Program& out, char* err, s
           snprintf(err, elen,
                    "op#%d %s: 需栈至少%d个值,当前深度%d(缺loadc/初始化)",
                    i, op_name((Op)in.op), pops, (int)d0);
+          utf8_trim_incomplete_tail(err);
         }
         return false;
       }
@@ -1057,6 +1063,7 @@ static const char* format_vm_string(const SandboxVM::Program& prog,
     i += clen;
   }
   out[w] = 0;
+  utf8_trim_incomplete_tail(out);
   return out;
 }
 
@@ -1291,7 +1298,8 @@ SandboxVM::StepStatus SandboxVM::step(Resume& s, const RunCtl& ctl) {
       const char* action = prog.strings[sid_act];
 
       mcp_policy_verdict_t mpv;
-      if (!mcp_tool_check_app_invoke(app, action, MCP_CALLER_AI, ctl.mcp_auth, ctl.mcp_now_ms, &mpv)) {
+      if (!mcp_tool_check_app_invoke_mode(app, action, MCP_CALLER_AI, ctl.ai_perm_mode,
+                                          ctl.mcp_auth, ctl.mcp_now_ms, &mpv)) {
         s.fault = FAULT_NOT_AUTHORIZED;
         faulted = true;
         break;

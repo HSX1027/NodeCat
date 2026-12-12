@@ -92,6 +92,17 @@ typedef struct {
     float    hdop;
 } loc_fix_t;
 
+/** 最近一次 HSPI_CMD_GNSS_READ 原始 GNSS 诊断快照 */
+typedef struct {
+    uint32_t poll_ok_cnt;
+    uint16_t nmea_lines;
+    uint16_t age_sec;
+    uint8_t  fix;
+    uint8_t  sats;
+    uint8_t  gga_lines;
+    uint8_t  flags;
+} loc_gnss_diag_t;
+
 /** 活跃校园好友条目（最多 LOC_MAX_PEERS = 8 位） */
 typedef struct LocPeer {
     bool     active;
@@ -168,6 +179,11 @@ loc_privacy_mode_t loc_share_get_privacy_mode(void);
 /** 更新真实 GNSS 定位；fix_valid=true 时刷新并持久化 last_known_fix，false 时自动允许缓存回退 */
 loc_status_t loc_share_update_gnss_fix(bool fix_valid, double lat, double lon,
                                        uint8_t sats, float hdop);
+
+/** 更新并只读查询最近一次 HSPI_CMD_GNSS_READ 原始 GNSS 诊断快照 */
+void         loc_share_update_gnss_diag(uint8_t fix, uint8_t sats, uint16_t nmea_lines,
+                                        uint8_t gga_lines, uint8_t flags, uint16_t age_sec);
+bool         loc_share_get_gnss_diag(loc_gnss_diag_t* out_diag);
 
 /** 解析 PICO `HSPI_CMD_GNSS_READ` 返回的 NMEA 片段（支持 $GNRMC/$GPRMC/$GNGGA/$GPGGA） */
 bool         loc_share_feed_nmea(const char* nmea_text, size_t len);

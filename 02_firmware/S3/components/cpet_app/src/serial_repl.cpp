@@ -1434,6 +1434,16 @@ static __attribute__((noinline)) void repl_cmd_loc_status(void) {
   } else {
     Serial.printf("[LOC] fix=无有效坐标 place=%s\n", self_place[0] ? self_place : "待定位");
   }
+  loc_gnss_diag_t gnss_diag = {};
+  (void)loc_share_get_gnss_diag(&gnss_diag);
+  Serial.printf("[LOC] gnss_raw: poll=%u fix=%u sats=%u nmea=%u gga=%u flags=0x%02X age=%us\n",
+                (unsigned)gnss_diag.poll_ok_cnt,
+                (unsigned)gnss_diag.fix,
+                (unsigned)gnss_diag.sats,
+                (unsigned)gnss_diag.nmea_lines,
+                (unsigned)gnss_diag.gga_lines,
+                (unsigned)gnss_diag.flags,
+                (unsigned)gnss_diag.age_sec);
   Serial.printf("[LOC] pair=%s (rem=%us)\n",
                 has_code ? code : "(无)", (unsigned)ttl);
   static LocPeer peers[LOC_MAX_PEERS];

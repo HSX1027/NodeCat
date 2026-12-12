@@ -5,7 +5,7 @@
  * @file gnss_parse.h
  * @brief GNSS NMEA 解析 (ATGM336H, 9600bps)。
  * 纯 C 头文件, 无硬件依赖, 可宿主机单元测试。
- * 支持 $GPGGA / $GNGGA 定位句, 提取 经纬度(十进制度)/海拔/定位质量/卫星数。
+ * 支持 $GPGGA / $GNGGA / $BDGGA / $GBGGA 定位句, 提取 经纬度(十进制度)/海拔/定位质量/卫星数。
  */
 
 #include <stdint.h>
@@ -58,7 +58,8 @@ static inline bool gnss_parse_gga(const char* s, gnss_fix_t* out) {
   if (!s || !out) return false;
   const char* p = s;
   if (*p == '$') p++;
-  if (!(p[0] == 'G' && (p[1] == 'P' || p[1] == 'N') &&
+  if (!(((p[0] == 'G' && (p[1] == 'P' || p[1] == 'N' || p[1] == 'B')) ||
+         (p[0] == 'B' && p[1] == 'D')) &&
         p[2] == 'G' && p[3] == 'G' && p[4] == 'A' && p[5] == ','))
     return false;
 

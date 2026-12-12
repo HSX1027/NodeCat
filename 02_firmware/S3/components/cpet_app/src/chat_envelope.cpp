@@ -141,6 +141,14 @@ bool chat_envelope_parse(const char* raw_reply, chat_envelope_t* out) {
                     trim_copy(out->ui, sizeof(out->ui), uiv.as<const char*>());
                 }
 
+                /* tool_call / hw_ctrl：可选结构化硬件控制调用 JSON */
+                JsonVariantConst tcv = doc["tool_call"];
+                if (tcv.isNull()) tcv = doc["hw_ctrl"];
+                if (tcv.is<JsonObjectConst>() && tcv.as<JsonObjectConst>().size() > 0 &&
+                    measureJson(tcv) < sizeof(out->tool_call)) {
+                    serializeJson(tcv, out->tool_call, sizeof(out->tool_call));
+                }
+
                 /* poke_fx：支持局部更新拍一拍反馈配置 */
                 JsonVariantConst pfxv = doc["poke_fx"];
                 if (pfxv.is<JsonObjectConst>() && pfxv.as<JsonObjectConst>().size() > 0) {

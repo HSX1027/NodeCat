@@ -127,17 +127,14 @@ public:
     ext_tmp_src_ = (srce & 0x80) ? 0x80 : 0x00;
 
     /* 与 env_diag.c 一致：4Hz, 8x 过采样 (kP = kT = 7864320), CFG_REG = 0x00 */
-    bool cfg_ok = write8(0x06, 0x23)                              /* PRS_CFG: 4Hz, 8x */
-               && write8(0x07, (uint8_t)(ext_tmp_src_ | 0x23))    /* TMP_CFG: ext/int + 4Hz, 8x */
-               && write8(0x09, 0x00)                              /* CFG_REG: no FIFO, no shift */
-               && write8(0x08, 0x07);                             /* MEAS_CFG: 连续 气压+温度 */
-    if (!cfg_ok) {
+    if (!apply_meas_config()) {
       Serial.printf("[DPS368] addr=0x%02X PROD_ID=0x%02X config write fail\n",
                     (unsigned)addr_, (unsigned)pid);
       return false;
     }
 
     ready_ = true;
+    fail_streak_ = 0;
     Serial.printf("[DPS368] OK addr=0x%02X PROD_ID=0x%02X MEAS_CFG=0x%02X COEF_SRCE=0x%02X(ext=%d)\n",
                   (unsigned)addr_, (unsigned)pid, (unsigned)mcfg, (unsigned)srce,
                   ext_tmp_src_ ? 1 : 0);
@@ -149,8 +146,12 @@ public:
    * 恢复时重新写回连续测量配置 */
   void standby() { if (ready_) (void)write8(0x08, 0x00); }
   void wake() {
-    if (!ready_) return;
-    (void)write8(0x08, 0x07);
+    if (!ready_) {
+      (void)begin();
+      return;
+    }
+    (void)apply_meas_config();
+    fail_streak_ = 0;
     /* 唤醒后等待首个气压转换完成 (MEAS_CFG bit4 PRS_RDY)，避免读到 0x000000 脏值 */
     uint32_t t0 = millis();
     while (millis() - t0 < 100) {
@@ -166,22 +167,33 @@ public:
   }
   bool is_ready() const { return ready_; }
 
-  /* 返回气压 hPa；temp_c 输出温度。失败返回 0。 */
+  /* 返回气压 hPa；temp_c 输出温度。失败返回 0（含自动切回连续模式与自愈重初始化）。 */
   float read_pressure_hpa(float* temp_c = nullptr) {
-    if (!ready_) return 0.0f;
+    if (!ready_) {
+      if (fail_streak_ < 3) fail_streak_ = 3;
+      return handle_read_fail(0xFF);
+    }
+
+    /* 先检查 MEAS_CFG(0x08) 模式位，若脱离连续 P+T (0x07) 则立即重配恢复 */
+    uint8_t mcfg = 0;
+    if (!read_reg(0x08, &mcfg, 1)) return handle_read_fail(0xFF);
+    if ((mcfg & 0x07) != 0x07) {
+      if (!apply_meas_config()) return handle_read_fail(mcfg);
+    }
 
     /* 等待 prs_rdy(bit4)/tmp_rdy(bit5)，I2C 异常立即退出，超时上限 100ms */
     uint32_t t0 = millis();
+    uint8_t last_mcfg = mcfg;
     while (true) {
-      uint8_t mcfg = 0;
-      if (!read_reg(0x08, &mcfg, 1)) return 0.0f;
+      if (!read_reg(0x08, &mcfg, 1)) return handle_read_fail(last_mcfg);
+      last_mcfg = mcfg;
       if ((mcfg & 0x30) == 0x30) break;
-      if (millis() - t0 >= 100) return 0.0f;
+      if (millis() - t0 >= 100) return handle_read_fail(last_mcfg);
       delay(5);
     }
 
     uint8_t raw[6] = {0};
-    if (!read_reg(0x00, raw, 6)) return 0.0f;
+    if (!read_reg(0x00, raw, 6)) return handle_read_fail(last_mcfg);
     int32_t prs = ((int32_t)raw[0] << 16) | ((int32_t)raw[1] << 8) | raw[2];
     if (prs & 0x800000) prs |= (int32_t)0xFF000000;
     int32_t tmp = ((int32_t)raw[3] << 16) | ((int32_t)raw[4] << 8) | raw[5];
@@ -189,7 +201,7 @@ public:
 
     /* 防脏值：rawP == 0 (转换未就绪/I2C全0) 时补偿公式退化为 c00/100 (797.9hPa)，
      * 0x800000 (-8388608) 为未就绪/饱和异常值；均直接拒收，保留上一次有效气压 */
-    if (prs == 0 || prs == -8388608) return 0.0f;
+    if (prs == 0 || prs == -8388608) return handle_read_fail(last_mcfg);
 
     const double kT = 7864320.0;  /* 8x 过采样 */
     const double kP = 7864320.0;
@@ -199,15 +211,39 @@ public:
     double P = c00_ + sp * (c10_ + sp * (c20_ + sp * c30_))
              + st * c01_ + st * sp * (c11_ + sp * c21_);
     if (temp_c) *temp_c = (float)T;
+    fail_streak_ = 0;
     return (float)(P / 100.0);   /* Pa -> hPa */
   }
 
   uint8_t address() const { return addr_; }
 
 private:
+  bool apply_meas_config() {
+    return write8(0x06, 0x23)                              /* PRS_CFG: 4Hz, 8x */
+        && write8(0x07, (uint8_t)(ext_tmp_src_ | 0x23))    /* TMP_CFG: ext/int + 4Hz, 8x */
+        && write8(0x09, 0x00)                              /* CFG_REG: no FIFO, no shift */
+        && write8(0x08, 0x07);                             /* MEAS_CFG: 连续 气压+温度 */
+  }
+
+  float handle_read_fail(uint8_t mcfg) {
+    if (fail_streak_ < 255) fail_streak_++;
+    if (fail_streak_ >= 3) {
+      uint32_t now = millis();
+      if (last_reinit_ms_ == 0 || (now - last_reinit_ms_ >= 5000u)) {
+        last_reinit_ms_ = now;
+        Serial.printf("[DPS368] auto-reinit mcfg=0x%02X streak=%u\n",
+                      (unsigned)mcfg, (unsigned)fail_streak_);
+        if (begin()) fail_streak_ = 0;
+      }
+    }
+    return 0.0f;
+  }
+
   bool ready_ = false;
   uint8_t addr_ = DPS368_ADDR;
   uint8_t ext_tmp_src_ = 0x80;
+  uint8_t fail_streak_ = 0;
+  uint32_t last_reinit_ms_ = 0;
   /* 先试主地址，再试备用地址；谁应答用谁。 */
   bool pick_addr() {
     const uint8_t cand[2] = { DPS368_ADDR, DPS368_ADDR_ALT };

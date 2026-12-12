@@ -237,6 +237,8 @@ public:
 
   /* 编译: AI 输出的 JSON 程序 -> 字节码。err 返回错误描述。 */
   bool compile(const char* json, size_t len, Program& out, char* err, size_t elen);
+  bool compile_mode(const char* json, size_t len, Program& out,
+                    uint8_t ai_perm_mode, char* err, size_t elen);
 
   /* ==========================================================================
    * MIG(ML-0263)：**可切片的执行**（Resume）—— 让 AI 程序不再"一跑就独占主循环"   *
@@ -365,9 +367,10 @@ public:
      *    它属于**正常终态**（见 `fault_is_normal_end`）：不回滚、不拉黑。 */
     int (*app_invoke_sink)(const char* app, const char* action, void* user) = nullptr;
     void* app_invoke_user = nullptr;
-    /* 可选：MCP 工具显式用户确认令牌与当前时间（nullptr 表示无用户二次确认） */
+    /* 可选：MCP 工具显式用户确认令牌、AI 权限模式与当前时间（nullptr 表示无用户二次确认） */
     const mcp_user_auth_t* mcp_auth = nullptr;
     uint32_t mcp_now_ms = 0;
+    uint8_t  ai_perm_mode = 1u;
   };
 
   /* 执行: inputs[] 依 JSON inputs 键序装载到 regs[0..n)。clock 供 TICKS(可空)。

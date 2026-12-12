@@ -5,6 +5,8 @@
 #include "overlay_skill_stage.h"
 #include "skill_canvas_fx.h"
 #include "ui_theme_ds.h"
+#include "cpet_lvgl_alloc.h"
+#include "utf8_safe.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,8 +56,9 @@ cpet_overlay_skill_stage_t *cpet_overlay_skill_stage_create(
     cpet_ds_init();
 
     cpet_overlay_skill_stage_t *ov =
-        (cpet_overlay_skill_stage_t *)calloc(1, sizeof(*ov));
+        (cpet_overlay_skill_stage_t *)cpet_lv_malloc(sizeof(*ov));
     if (!ov) return NULL;
+    memset(ov, 0, sizeof(*ov));
     ov->on_stop = on_stop;
     ov->user_data = user_data;
 
@@ -168,12 +171,17 @@ void cpet_overlay_skill_stage_update(
     }
 
     char clean_sname[64];
-    cpet_lvgl_sanitize_utf8(clean_sname, state->skill_name[0] ? state->skill_name : "实验微技能",
-                            sizeof(clean_sname));
+    cpet_utf8_safe_copy(clean_sname, sizeof(clean_sname),
+                        state->skill_name[0] ? state->skill_name : "实验微技能");
+    cpet_lvgl_sanitize_utf8(clean_sname, clean_sname, sizeof(clean_sname));
+    utf8_trim_incomplete_tail(clean_sname);
     lv_label_set_text(ov->lbl_skill, clean_sname);
 
-    const char *mood = state->mood_label[0] ? state->mood_label : "运行中";
-    cpet_ds_update_pill(ov->pill_mood, mood, mood_pill_color(mood));
+    char clean_mood[32];
+    cpet_utf8_safe_copy(clean_mood, sizeof(clean_mood),
+                        state->mood_label[0] ? state->mood_label : "运行中");
+    utf8_trim_incomplete_tail(clean_mood);
+    cpet_ds_update_pill(ov->pill_mood, clean_mood, mood_pill_color(clean_mood));
 
     if (state->has_image && state->rgb565_pixels && state->img_w > 0 && state->img_h > 0) {
         skill_canvas_fx_clear();
@@ -196,8 +204,9 @@ void cpet_overlay_skill_stage_update(
         lv_obj_set_style_text_color(ov->lbl_text, lv_color_hex(CPET_COL_TEXT_SECOND), 0);
         lv_obj_align(ov->lbl_text, LV_ALIGN_TOP_MID, 0, (lv_coord_t)(state->img_h + 16));
         char clean_text[256];
-        cpet_lvgl_sanitize_utf8(clean_text, state->text[0] ? state->text : "实验画布输出",
-                                sizeof(clean_text));
+        cpet_utf8_safe_copy(clean_text, sizeof(clean_text), state->text[0] ? state->text : "实验画布输出");
+        cpet_lvgl_sanitize_utf8(clean_text, clean_text, sizeof(clean_text));
+        utf8_trim_incomplete_tail(clean_text);
         lv_label_set_text(ov->lbl_text, clean_text);
     } else if (state->has_canvas) {
         cpet_ds_update_pill(ov->pill_exp, "试验功能 · 动态画布", CPET_COL_CYAN);
@@ -206,29 +215,79 @@ void cpet_overlay_skill_stage_update(
         skill_canvas_fx_clear();
         skill_canvas_fx_set_visible(true);
 
-        /* 三段安全垂直分区 (y=0..25% / 26..72% / 73..100%) 防重叠 */
+        char cv_clean[128];
+        /* 三段安全垂直分区 (y=0..25% / 26..72% / 73..100%) 防重叠；先画底层 orb 光球再画前景 arc/bar/hero */
+        if (state->cv_val_valid[3] || state->cv_color_valid[3] ||
+            (state->cv_text_valid[3] && state->cv_texts[3][0])) {
+            int32_t ov_pct = state->cv_val_valid[3] ? state->cv_vals[3] : 50;
+            if (ov_pct < 0) ov_pct = 0;
+            if (ov_pct > 100) ov_pct = 100;
+            uint32_t orb0_col = cv_slot_color(state, 3, cv_slot_color(state, 0, CPET_COL_PURPLE));
+            int32_t orb0_sz = 18 + (ov_pct * 14) / 100;
+            skill_canvas_fx_set_orb(0, 18 + (ov_pct / 6), 32, orb0_sz, orb0_sz,
+                                    CV_FX_ALIGN_CENTER, orb0_col);
+            if (ov_pct >= 35 || state->cv_color_valid[3]) {
+                skill_canvas_fx_set_orb(1, 82 - (ov_pct / 6), 68, 20, 20,
+                                        CV_FX_ALIGN_CENTER,
+                                        cv_slot_color(state, 1, CPET_COL_CYAN));
+            }
+            if (!state->mood_label[0] && state->cv_text_valid[3] && state->cv_texts[3][0]) {
+                cpet_utf8_safe_copy(cv_clean, sizeof(cv_clean), state->cv_texts[3]);
+                utf8_trim_incomplete_tail(cv_clean);
+                cpet_ds_update_pill(ov->pill_mood, cv_clean, orb0_col);
+            }
+        }
         if (state->cv_text_valid[0] && state->cv_texts[0][0]) {
+            cpet_utf8_safe_copy(cv_clean, sizeof(cv_clean), state->cv_texts[0]);
+            utf8_trim_incomplete_tail(cv_clean);
             skill_canvas_fx_set_hero(0, 50, 14, 92, 22, CV_FX_ALIGN_CENTER,
-                                     state->cv_texts[0],
+                                     cv_clean,
                                      cv_slot_color(state, 0, 0xE2E8F0),
                                      CV_FX_FONT_TITLE, true);
         }
         const bool has_mid_txt = state->cv_text_valid[1] && state->cv_texts[1][0];
         if (has_mid_txt) {
-            skill_canvas_fx_set_hero(1, 50, 44, 92, 28, CV_FX_ALIGN_CENTER,
-                                     state->cv_texts[1],
-                                     cv_slot_color(state, 1, 0xF8FAFC),
-                                     CV_FX_FONT_NUM_LG, true);
+            cpet_utf8_safe_copy(cv_clean, sizeof(cv_clean), state->cv_texts[1]);
+            utf8_trim_incomplete_tail(cv_clean);
+            if (state->cv_val_valid[2]) {
+                skill_canvas_fx_set_hero(1, 35, 44, 62, 28, CV_FX_ALIGN_CENTER,
+                                         cv_clean,
+                                         cv_slot_color(state, 1, 0xF8FAFC),
+                                         CV_FX_FONT_NUM_LG, true);
+                skill_canvas_fx_set_arc(1, 82, 44, 24, 24, CV_FX_ALIGN_CENTER,
+                                        cv_pct_to_fx(state->cv_vals[2]),
+                                        cv_slot_color(state, 2, CPET_COL_AMBER),
+                                        8, 1);
+            } else {
+                skill_canvas_fx_set_hero(1, 50, 44, 92, 28, CV_FX_ALIGN_CENTER,
+                                         cv_clean,
+                                         cv_slot_color(state, 1, 0xF8FAFC),
+                                         CV_FX_FONT_NUM_LG, true);
+            }
             if (state->cv_val_valid[0]) {
                 skill_canvas_fx_set_bar(0, 50, 66, 88, 8, CV_FX_ALIGN_CENTER,
                                         cv_pct_to_fx(state->cv_vals[0]),
                                         cv_slot_color(state, 2, cv_slot_color(state, 0, CPET_COL_CYAN)));
             }
+        } else if (state->cv_val_valid[0] && state->cv_val_valid[2]) {
+            skill_canvas_fx_set_arc(0, 32, 48, 34, 34, CV_FX_ALIGN_CENTER,
+                                    cv_pct_to_fx(state->cv_vals[0]),
+                                    cv_slot_color(state, 1, cv_slot_color(state, 0, CPET_COL_CYAN)),
+                                    9, 0);
+            skill_canvas_fx_set_arc(1, 68, 48, 34, 34, CV_FX_ALIGN_CENTER,
+                                    cv_pct_to_fx(state->cv_vals[2]),
+                                    cv_slot_color(state, 2, CPET_COL_AMBER),
+                                    9, 1);
         } else if (state->cv_val_valid[0]) {
             skill_canvas_fx_set_arc(0, 50, 48, 42, 42, CV_FX_ALIGN_CENTER,
                                     cv_pct_to_fx(state->cv_vals[0]),
                                     cv_slot_color(state, 1, cv_slot_color(state, 0, CPET_COL_CYAN)),
                                     10, 0);
+        } else if (state->cv_val_valid[2]) {
+            skill_canvas_fx_set_arc(1, 50, 48, 42, 42, CV_FX_ALIGN_CENTER,
+                                    cv_pct_to_fx(state->cv_vals[2]),
+                                    cv_slot_color(state, 2, CPET_COL_AMBER),
+                                    10, 1);
         }
         if (state->cv_val_valid[1]) {
             skill_canvas_fx_set_bar(1, 50, 76, 84, 7, CV_FX_ALIGN_CENTER,
@@ -239,13 +298,17 @@ void cpet_overlay_skill_stage_update(
                                   ? state->cv_texts[2]
                                   : (state->text[0] ? state->text : NULL);
         if (bot_txt && bot_txt[0] && !state->cv_val_valid[1]) {
+            cpet_utf8_safe_copy(cv_clean, sizeof(cv_clean), bot_txt);
+            utf8_trim_incomplete_tail(cv_clean);
             skill_canvas_fx_set_hero(2, 50, 86, 92, 20, CV_FX_ALIGN_CENTER,
-                                     bot_txt,
+                                     cv_clean,
                                      cv_slot_color(state, 2, 0x94A3B8),
                                      CV_FX_FONT_BODY, false);
         } else if (bot_txt && bot_txt[0]) {
+            cpet_utf8_safe_copy(cv_clean, sizeof(cv_clean), bot_txt);
+            utf8_trim_incomplete_tail(cv_clean);
             skill_canvas_fx_set_hero(2, 50, 90, 92, 16, CV_FX_ALIGN_CENTER,
-                                     bot_txt,
+                                     cv_clean,
                                      cv_slot_color(state, 2, 0x94A3B8),
                                      CV_FX_FONT_SMALL, false);
         }
@@ -258,10 +321,11 @@ void cpet_overlay_skill_stage_update(
         lv_obj_set_style_text_font(ov->lbl_text, CPET_FONT_20, 0);
         lv_obj_set_style_text_color(ov->lbl_text, lv_color_hex(CPET_COL_TEXT_PRIMARY), 0);
         char clean_text[256];
-        cpet_lvgl_sanitize_utf8(clean_text,
-                                state->text[0] ? state->text
-                                               : "微技能运行中...\n(表现异常可随时点击下方停止)",
-                                sizeof(clean_text));
+        cpet_utf8_safe_copy(clean_text, sizeof(clean_text),
+                            state->text[0] ? state->text
+                                           : "微技能运行中...\n(表现异常可随时点击下方停止)");
+        cpet_lvgl_sanitize_utf8(clean_text, clean_text, sizeof(clean_text));
+        utf8_trim_incomplete_tail(clean_text);
         lv_label_set_text(ov->lbl_text, clean_text);
         lv_obj_center(ov->lbl_text);
     }

@@ -874,11 +874,15 @@ def main():
     portal_db = args.portal_db.strip() or os.path.join(
         os.path.dirname(os.path.abspath(args.data_file)), "portal.db"
     )
+    ai_sim_out_root = os.environ.get("CPET_AI_SIM_OUT_DIR", "").strip() or os.path.join(
+        os.path.dirname(os.path.abspath(portal_db)), "ai_sim_frames"
+    )
     httpd, _ = create_server(
         host=args.host,
         port=args.port,
         friends_path=args.data_file,
         portal_db_path=portal_db,
+        ai_sim_out_root=ai_sim_out_root,
     )
 
     def _shutdown(signum, frame):

@@ -55,6 +55,7 @@ typedef struct {
     uint8_t rest_min;          /**< v0.18.0：猫请求/应约安静休息的分钟数（0..30） */
     bool    end_conversation;  /**< true = 猫判断对话自然告一段落 */
     char    ui[CHAT_ENVELOPE_UI_LEN]; /**< v0.21.0：界面修改。JSON 对象原文（如 {"accent":"#FF8FB1"}）或命令 revert / revert:N / reset / preset:名字；空 = 不改 */
+    char    tool_call[384];           /**< 可选：MCP 硬件控制工具 JSON（如 {"tool":"haptic_pattern","pattern":"heartbeat"}） */
     cpet_poke_fx_patch_t poke_fx;     /**< 阶段 2：点对点拍一拍自定义反馈局部更新（has_poke_fx=false 表示不改） */
 } chat_envelope_t;
 

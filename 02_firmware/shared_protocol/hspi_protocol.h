@@ -229,6 +229,7 @@ typedef struct __attribute__((packed)) {
 
 #define HSPI_GNSS_FLAG_VALID_EVER  (1u << 0) /* 曾收到过有效定位 (fix > 0) */
 #define HSPI_GNSS_FLAG_FRESH_FIX   (1u << 1) /* 当前定位有效且未过期 */
+#define HSPI_GNSS_FLAG_RAW_UART_RX (1u << 2) /* UART2 收到过任意非零原始字节 */
 
 /* Compact GNSS snapshot returned by HSPI_CMD_GNSS_READ (0x66). 20 B. */
 typedef struct __attribute__((packed)) {
@@ -238,8 +239,9 @@ typedef struct __attribute__((packed)) {
     uint16_t age_sec;     /* 距最近一次有效定位秒数 (未曾定位时 0xFFFF) */
     uint8_t  fix;         /* 0=无定位 1=GPS 2=DGPS */
     uint8_t  sats;        /* 参与定位卫星数 */
-    uint8_t  flags;       /* bit0=valid_ever, bit1=fresh_fix */
-    uint8_t  reserved[3]; /* 对齐填充至 20 B (4B 对齐) */
+    uint8_t  flags;       /* bit0=valid_ever, bit1=fresh_fix, bit2=raw_uart_rx */
+    uint16_t nmea_lines;  /* 累计收到以 '$' 开头的 NMEA 行数 (饱和上限 65535) */
+    uint8_t  gga_lines;   /* 累计解析到的 GGA 句数 (饱和上限 255) */
 } hspi_gnss_packet_t;
 
 #if defined(__cplusplus)

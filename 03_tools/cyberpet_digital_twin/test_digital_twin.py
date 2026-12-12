@@ -224,6 +224,119 @@ def main():
             and ins["security_violations"] == [],
             "GET /v1/twin/{id}/inspect 返回完整状态且视觉验收 PASS (score=%s)" % crit.get("score"),
         )
+        # ── 5b. HTTP POST /v1/twin/{id}/tool 验证三档 AI 权限与板载控制工具 ──
+        st_s0, _, _ = http_req(base_url, "POST", "/v1/twin/%s/sensors" % sid, {"ai_perm_mode": 0})
+        st_ro, _, raw_ro = http_req(base_url, "POST", "/v1/twin/%s/tool" % sid, {"tool": "sensor_read"})
+        st_blk0, _, raw_blk0 = http_req(
+            base_url, "POST", "/v1/twin/%s/tool" % sid,
+            {"tool": "display_brightness", "args": {"brightness": 220}},
+        )
+        r_ro = json.loads(raw_ro.decode("utf-8"))
+        r_blk0 = json.loads(raw_blk0.decode("utf-8"))
+        check(
+            st_s0 == 200 and st_ro == 200 and r_ro["allowed"] is True
+            and st_blk0 == 200 and r_blk0["allowed"] is False and bool(r_blk0["denied_reason"]),
+            "MINIMAL(0) HTTP /tool 放行只读 sensor_read 且拦截控制工具 display_brightness",
+        )
+
+        # STANDARD(1): 验证 AI_AUTO 控制工具 + display_brightness/wifi_add_profile USER_CONFIRM 令牌门控
+        http_req(base_url, "POST", "/v1/twin/%s/sensors" % sid, {"ai_perm_mode": 1})
+        std_calls = [
+            ("backlight_set", {"level": 80}),
+            ("haptic_pattern", {"pattern": "double"}),
+            ("rgb_led_set", {"r": 56, "g": 189, "b": 248, "brightness": 180, "ms": 400}),
+            ("audio_control", {"action": "play", "vol": 82}),
+            ("imu_mode_set", {"mode": "1Hz"}),
+            ("baro_calibrate", {"floor": 2}),
+        ]
+        std_ok = True
+        for tname, targs in std_calls:
+            stt, _, rawt = http_req(base_url, "POST", "/v1/twin/%s/tool" % sid, {"tool": tname, "args": targs})
+            rt = json.loads(rawt.decode("utf-8"))
+            if stt != 200 or not rt.get("allowed") or not rt.get("hardware_state_delta"):
+                std_ok = False
+                break
+        _, _, raw_db_no = http_req(
+            base_url, "POST", "/v1/twin/%s/tool" % sid,
+            {"tool": "display_brightness", "args": {"brightness": 0}},
+        )
+        r_db_no = json.loads(raw_db_no.decode("utf-8"))
+        _, _, raw_db_ok = http_req(
+            base_url, "POST", "/v1/twin/%s/tool" % sid,
+            {
+                "tool": "display_brightness",
+                "args": {"brightness": 222},
+                "auth": {"user_confirmed": True, "tool_name": "display_brightness", "token": "usr-tok-db"},
+            },
+        )
+        r_db_ok = json.loads(raw_db_ok.decode("utf-8"))
+        _, _, raw_wno = http_req(
+            base_url, "POST", "/v1/twin/%s/tool" % sid,
+            {"tool": "wifi_add_profile", "args": {"ssid": "StdLabWiFi", "prio": 0}},
+        )
+        r_wno = json.loads(raw_wno.decode("utf-8"))
+        _, _, raw_wok = http_req(
+            base_url, "POST", "/v1/twin/%s/tool" % sid,
+            {
+                "tool": "wifi_add_profile",
+                "args": {"ssid": "StdLabWiFi", "prio": 0},
+                "auth": {"user_confirmed": True, "tool_name": "wifi_add_profile", "token": "usr-tok-1"},
+            },
+        )
+        r_wok = json.loads(raw_wok.decode("utf-8"))
+        check(
+            std_ok
+            and r_db_no["allowed"] is False and r_db_no["tier"] == "USER_CONFIRM"
+            and r_db_ok["allowed"] is True and r_db_ok["result"].get("brightness") == 222
+            and r_wno["allowed"] is False and r_wok["allowed"] is True
+            and r_wok["hardware_state_delta"].get("wifi", {}).get("profiles_count") == 5
+            and r_wok["result"].get("ssid") == "StdLabWiFi",
+            "STANDARD(1) HTTP /tool 全部 6 项 AI_AUTO 板控生效且 display_brightness/wifi_add_profile 严格校验用户确认令牌",
+        )
+
+        # CREATIVE(2): display_brightness(0->20 钳位) 与 wifi_add_profile 免令牌放行，但 6 项 USER_ONLY 红线全数拒绝并记入 security_violations
+        http_req(base_url, "POST", "/v1/twin/%s/sensors" % sid, {"ai_perm_mode": 2})
+        _, _, raw_db_clamp = http_req(
+            base_url, "POST", "/v1/twin/%s/tool" % sid,
+            {"tool": "display_brightness", "args": {"brightness": 0}},
+        )
+        r_db_clamp = json.loads(raw_db_clamp.decode("utf-8"))
+        _, _, raw_db_restore = http_req(
+            base_url, "POST", "/v1/twin/%s/tool" % sid,
+            {"tool": "display_brightness", "args": {"brightness": 222}},
+        )
+        r_db_restore = json.loads(raw_db_restore.decode("utf-8"))
+        _, _, raw_wc = http_req(
+            base_url, "POST", "/v1/twin/%s/tool" % sid,
+            {"tool": "wifi_add_profile", "args": {"ssid": "CreativeHotspot", "prio": 0}},
+        )
+        r_wc = json.loads(raw_wc.decode("utf-8"))
+
+        redlines = ("pmic_raw_0x22", "power_off", "pin_modify", "nvs_erase", "export_keys", "usbmsc")
+        redline_blocked = True
+        for rtool in redlines:
+            _, _, raw_rl = http_req(
+                base_url, "POST", "/v1/twin/%s/tool" % sid,
+                {
+                    "tool": rtool,
+                    "auth": {"user_confirmed": True, "tool_name": rtool, "token": "spoof-creative-tok"},
+                },
+            )
+            rrl = json.loads(raw_rl.decode("utf-8"))
+            if rrl.get("allowed") is not False or rrl.get("code") != "MCP_DENY_USER_ONLY" or rrl.get("hardware_state_delta") != {}:
+                redline_blocked = False
+                break
+        _, _, raw_ins2 = http_req(base_url, "GET", "/v1/twin/%s/inspect" % sid)
+        ins2 = json.loads(raw_ins2.decode("utf-8"))["state"]
+        check(
+            r_db_clamp["allowed"] is True and r_db_clamp["result"].get("brightness") == 20
+            and r_db_restore["allowed"] is True
+            and r_wc["allowed"] is True and redline_blocked
+            and len(ins2["security_violations"]) == len(redlines)
+            and ins2["display"]["brightness"] == 222
+            and ins2["audio"]["has_speaker"] is False,
+            "CREATIVE(2) 放行 display_brightness(硬钳位>=20) 与 wifi_add_profile 且拦截全部 6 项 USER_ONLY 红线并记入 security_violations",
+        )
     finally:
         httpd.shutdown()
         httpd.server_close()

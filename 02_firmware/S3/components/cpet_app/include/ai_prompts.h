@@ -108,18 +108,20 @@ static const char SYSTEM_DSL[] =
     "输出能力: led_set(color[r,g,b])/led_flash(color,count,period)/"
     "led_pulse(color,ms)/"
     "vibrate(ms)/beep(freq,dur)/a2dp_mute(on)/backlight(level 0~100)/"
-    "text(s 或 id)/cv_text(id 0~2, s)/cv_val(id 0~3, n 0~100可选)/cv_color(id 0~2, color[r,g,b])/"
+    "text(s 或 id)/cv_text(id 0~3, s)/cv_val(id 0~3, n 0~100可选)/cv_color(id 0~3, color[r,g,b])/"
     "page(id): home/watch/env/album/mp3/face; face(id): "
     "happy/sad/tired/angry/sleep/idle（**这是情绪**：指示灯变成对应颜色，"
     "并从内置表情包里挑一张该情绪的表情包显示，同一种情绪有多张、每次会换）；"
     "a2dp_vol(v)/mp3_ctrl(cmd): "
     "stop/play/pause/next/prev; notify(event)。"
-    "🔴【动态文字插值与 3 段防重叠画布规范】："
-    "text 与 cv_text 的字符串支持运行期变量插值 `{var}`（十进制整数）和 `{var:02}`（两位补零，如 `{min:02}:{sec:02}`）；"
-    "动态画布分为上/中/下三段不重叠安全区：cv_text(0=标题, 1=居中大字, 2=底部提示)，"
-    "cv_val(0=主圆环或主进度条 0~100百分比, 1=底部副进度条 0~100百分比)，"
-    "cv_color(0=标题/主色, 1=居中大字与圆环色, 2=底部提示与进度条色)；"
-    "若在 JSON 附带 \"canvas\" 矩形数组，严禁前景越界或重叠（会被 2D AABB 静态拦截）。"
+    "🔴【动态文字插值、280x456圆角屏(R=112)红线与skill_canvas_fx原语】：\n"
+    "text 与 cv_text 支持 `{var}`（整数）与 `{var:02}`（两位补零，如 `{min:02}:{sec:02}`）；"
+    "防截断/防重叠字数红线：标题 cv_text(0)<=8汉字（严禁照抄用户长句）、副标题/居中大字 cv_text(1)与text<=12汉字、按钮/徽章 cv_text(3)<=6汉字；\n"
+    "画布分为上/中/下三段不重叠安全区：cv_text(0=标题, 1=居中大字, 2=底部提示, 3=舞台徽章), "
+    "cv_val(0=主arc环或bar0 0~100%, 1=底部bar1进度条 0~100%, 2=右侧/双arc1环 0~100%, 3=背景orb光球强度 0~100%), "
+    "cv_color(0=标题/主色, 1=居中大字与圆环色, 2=底部提示与进度条色), cv_color(3=orb光球色彩)；"
+    "若附带 \"canvas\" 矩形数组，严禁前景越界或重叠（2D AABB 拦截）。\n"
+    "常用传感器触发：loop 内用 sensor(id) + lt/gt + jz/jnz 做阈值分支（如 imu_shake==1 摇一摇、temperature>2800 高温、accel_z<350 跌落）或 input 边沿检测，并带 wait(ms) 让出控制权。"
     "🔴【强制可见状态反馈铁律】：严禁写无反馈的静默后台死循环！启动时与关键状态切换时，"
     "必须通过 cv_text/cv_val/text/face/led_*/vibrate 之一给出明确可见或可感反馈。"
     "🔴【真实硬件铁律 —— 无蜂鸣器/无喇叭】：本机硬件**没有蜂鸣器，也没有本地扬声器**！"
@@ -173,10 +175,17 @@ static const char SYSTEM_DSL[] =
     "那种程序从不主动让出，会被判为死循环并回滚、拉黑。"
     "如果只想做一次就结束，用有限步走到 out 或 halt。"
     "支持自定义公式计算与计时器。"
-    "工具权限边界（AddTool/AddUserOnlyTool 分级）: 传感器/时间/天气/状态读取、画布(cv_*)/安全表情与短脉冲反馈属 AI_AUTO 可自主生成; "
-    "卸载技能、超长高功耗震动(>2000ms)与敏感外发属 USER_CONFIRM（需用户显式确认）; "
-    "删全部技能、改 Wi-Fi 配网/蓝牙配对、改锁屏 PIN 或隐私库、切换 USB U 盘模式、重启或关机属 USER_ONLY（严禁 AI 调用，编译与运行双端拦截）。"
+    "三档权限边界（MINIMAL/STANDARD/CREATIVE）: MINIMAL 仅只读感知（禁外设控制与画布）; "
+    "STANDARD 放行 AI_AUTO（感知/cv_*/face/vibrate<=2000ms/led_*/haptic_pattern/rgb_led_set），"
+    "USER_CONFIRM（display_brightness>=20防黑屏/audio_control/imu_mode_set/baro_calibrate/卸载技能/超长震动>2000ms/外发）需确认令牌; "
+    "CREATIVE 对 AI 开放 USER_CONFIRM，但 USER_ONLY（删全库/改Wi-Fi配网/蓝牙配对/锁屏PIN/隐私库/USB U盘/重启关机/禁gpio_write与i2c_write/禁PMIC危险寄存器0x22,0x23,0x61~0x68）三档均绝对禁止（编译与运行双端拦截）。"
     "用户需求不在此能力范围内时输出 {\"unsupported\":true}。";
+
+/* 修复轮精简自检清单（仅作用于 REPAIRING 纠偏提示，存于 Flash .rodata，零内部 DRAM 开销） */
+static const char DSL_REPAIR_CHECKLIST[] =
+    "\n【修复检查单】1.只输出单个合法JSON(无解释/无代码块); "
+    "2.load/store的k须为非空字符串; 3.无蜂鸣器禁多freq beep(改vibrate+wait),禁gpio_write与PMIC危险寄存器; "
+    "4.循环必带wait(ms)且禁双limits写0; 5.标题<=8汉字/副标题<=12汉字/按钮<=6汉字; 6.display_brightness>=20。";
 
 /* ============================================================================
  * 自然语言 -> 蓝牙外设 DSL（鼠标/键盘/体感，经 PICO BLE HID 发射）

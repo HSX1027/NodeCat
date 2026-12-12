@@ -4,6 +4,7 @@
  */
 
 #include "mcp_tool_policy.h"
+#include "utf8_safe.h"
 #include <ArduinoJson.h>
 #include <stdio.h>
 #include <string.h>
@@ -27,7 +28,9 @@ static const mcp_tool_entry_t kMcpToolTable[] = {
     { "text_show",         TOOL_TIER_AI_AUTO,      "安全区文字与短句反馈" },
     { "meme_show",         TOOL_TIER_AI_AUTO,      "按情绪与标签显示表情包" },
     { "led_fx",            TOOL_TIER_AI_AUTO,      "受控指示灯灯效（led_set/led_flash/led_pulse）" },
+    { "rgb_led_set",       TOOL_TIER_AI_AUTO,      "设置受控 WS2812 RGB 颜色与亮度上限" },
     { "vibrate_pulse",     TOOL_TIER_AI_AUTO,      "短脉冲触觉震动反馈（<=2000ms）" },
+    { "haptic_pattern",    TOOL_TIER_AI_AUTO,      "预设震动节奏（tap/double/heartbeat/alert/celebrate）" },
     { "backlight_set",     TOOL_TIER_AI_AUTO,      "调节屏幕背光亮度（0~100）" },
     { "hid_input",         TOOL_TIER_AI_AUTO,      "受控 BLE HID 相对移动与按键输入" },
     { "media_download",    TOOL_TIER_AI_AUTO,      "受白名单约束的媒体资源下载" },
@@ -47,6 +50,10 @@ static const mcp_tool_entry_t kMcpToolTable[] = {
     { "ota_switch",           TOOL_TIER_USER_CONFIRM, "切换或回退客体固件槽（ota_1/ota_0）" },
     { "config_privacy_write", TOOL_TIER_USER_CONFIRM, "修改称呼约定或敏感个性化偏好" },
     { "wifi_add_profile",     TOOL_TIER_USER_CONFIRM, "添加并连接用户指定的 Wi-Fi 网络" },
+    { "display_brightness",   TOOL_TIER_USER_CONFIRM, "调节 AMOLED 亮度（20..255，硬下限 20 防黑屏）" },
+    { "audio_control",        TOOL_TIER_USER_CONFIRM, "控制音乐播放/暂停/切歌/调音量（0..100）" },
+    { "imu_mode_set",         TOOL_TIER_USER_CONFIRM, "按需开关 imu_fast（20Hz/1Hz）" },
+    { "baro_calibrate",       TOOL_TIER_USER_CONFIRM, "标定当前楼层气压基准" },
 
     /* ── 3. USER_ONLY：仅限用户本地操作，严禁 AI 自主触发 ── */
     { "skill_delete_all",     TOOL_TIER_USER_ONLY, "清空或批量删除技能仓库" },
@@ -76,7 +83,7 @@ static void set_verdict(mcp_policy_verdict_t* out,
     out->allowed = allowed;
     out->tier    = tier;
     out->code    = code;
-    snprintf(out->reason, sizeof(out->reason), "%s", msg ? msg : "");
+    cpet_utf8_safe_copy(out->reason, sizeof(out->reason), msg ? msg : "");
 }
 
 static mcp_policy_code_t validate_user_auth(const mcp_user_auth_t* auth,
@@ -95,6 +102,7 @@ static mcp_policy_code_t validate_user_auth(const mcp_user_auth_t* auth,
                  "用户确认令牌作用域不匹配（期望 %.16s，实际 %.16s）",
                  expected_tool,
                  (auth->tool_name && auth->tool_name[0]) ? auth->tool_name : "<empty>");
+        utf8_trim_incomplete_tail(err_out);
         return MCP_DENY_CONFIRM_MISMATCH;
     }
     if (auth->expires_ms != 0 &&
@@ -102,6 +110,7 @@ static mcp_policy_code_t validate_user_auth(const mcp_user_auth_t* auth,
         snprintf(err_out, err_cap,
                  "用户确认令牌已过期（now=%lu, exp=%lu）",
                  (unsigned long)now_ms, (unsigned long)auth->expires_ms);
+        utf8_trim_incomplete_tail(err_out);
         return MCP_DENY_CONFIRM_EXPIRED;
     }
     err_out[0] = '\0';
@@ -286,7 +295,7 @@ bool mcp_tool_authorize(const char* tool_name,
 }
 
 /* ── DSL / Rule 静态映射辅助 ─────────────────────────────────────────────── */
-static const char* map_dsl_op_to_mcp_tool(const char* op) {
+static const char* map_dsl_op_to_mcp_tool(const char* op, uint8_t ai_perm_mode) {
     if (!op || op[0] == '\0') return NULL;
     if (strcmp(op, "usb_msc") == 0)        return "usb_msc_toggle";
     if (strcmp(op, "reboot") == 0 ||
@@ -303,24 +312,39 @@ static const char* map_dsl_op_to_mcp_tool(const char* op) {
     if (strcmp(op, "skill_delete") == 0)   return "skill_uninstall";
     if (strcmp(op, "ota_rollback") == 0)   return "ota_switch";
     if (strcmp(op, "outbound_send") == 0)  return "outbound_share";
-    /* 若直接写了权限表里的受限工具名（如 usb_msc_toggle / device_reboot / skill_uninstall 等） */
+    if (strcmp(op, "vibrate") == 0 || strcmp(op, "beep") == 0) {
+        return "vibrate_pulse";
+    }
+    if (ai_perm_mode == MCP_AI_PERM_MINIMAL) {
+        if (strcmp(op, "led_set") == 0 || strcmp(op, "led_flash") == 0 ||
+            strcmp(op, "led_pulse") == 0) {
+            return "led_fx";
+        }
+        if (strcmp(op, "backlight") == 0)  return "backlight_set";
+        if (strcmp(op, "cv_text") == 0 || strcmp(op, "cv_val") == 0 ||
+            strcmp(op, "cv_color") == 0)  return "canvas_draw";
+    }
+    /* 若直接写了权限表里的工具名（如 usb_msc_toggle / display_brightness / haptic_pattern 等） */
     const mcp_tool_entry_t* e = mcp_tool_lookup(op);
-    if (e && e->tier != TOOL_TIER_AI_AUTO) {
+    if (e && (ai_perm_mode == MCP_AI_PERM_MINIMAL || e->tier != TOOL_TIER_AI_AUTO)) {
         return e->name;
     }
     return NULL;
 }
 
 static bool authorize_tool_for_linter(const char* tool_name,
+                                      uint8_t ai_perm_mode,
                                       const mcp_user_auth_t* auth,
                                       uint32_t now_ms,
                                       int32_t arg_param,
                                       char* err_out,
                                       size_t err_cap) {
     mcp_policy_verdict_t v;
-    if (!mcp_tool_authorize_with_args(tool_name, MCP_CALLER_AI, auth, now_ms, arg_param, &v)) {
+    if (!mcp_tool_authorize_mode(tool_name, MCP_CALLER_AI, ai_perm_mode,
+                                 auth, now_ms, arg_param, &v)) {
         if (err_out && err_cap > 0) {
             snprintf(err_out, err_cap, "MCP 权限边界拒绝：%s", v.reason);
+            utf8_trim_incomplete_tail(err_out);
         }
         return false;
     }
@@ -329,6 +353,7 @@ static bool authorize_tool_for_linter(const char* tool_name,
 
 static bool check_dsl_obj_item(JsonObjectConst obj,
                                const char* verb_key,
+                               uint8_t ai_perm_mode,
                                const mcp_user_auth_t* auth,
                                uint32_t now_ms,
                                char* err_out,
@@ -340,7 +365,7 @@ static bool check_dsl_obj_item(JsonObjectConst obj,
     if (strcmp(op, "mcp_call") == 0 || strcmp(op, "tool_call") == 0) {
         const char* tname = obj["tool"] | (obj["name"] | "");
         int32_t ms = obj["ms"] | 0;
-        return authorize_tool_for_linter(tname, auth, now_ms, ms, err_out, err_cap);
+        return authorize_tool_for_linter(tname, ai_perm_mode, auth, now_ms, ms, err_out, err_cap);
     }
 
     /* 2. app_invoke 节点在编译期也必须过 MCP 权限分级 */
@@ -349,9 +374,11 @@ static bool check_dsl_obj_item(JsonObjectConst obj,
         const char* act = obj["action"] | "";
         if (app[0] != '\0' && act[0] != '\0') {
             mcp_policy_verdict_t v;
-            if (!mcp_tool_check_app_invoke(app, act, MCP_CALLER_AI, auth, now_ms, &v)) {
+            if (!mcp_tool_check_app_invoke_mode(app, act, MCP_CALLER_AI, ai_perm_mode,
+                                                auth, now_ms, &v)) {
                 if (err_out && err_cap > 0) {
                     snprintf(err_out, err_cap, "MCP 权限边界拒绝：%s", v.reason);
+                    utf8_trim_incomplete_tail(err_out);
                 }
                 return false;
             }
@@ -360,19 +387,20 @@ static bool check_dsl_obj_item(JsonObjectConst obj,
     }
 
     /* 3. 映射已知敏感/受限动词 */
-    const char* mapped = map_dsl_op_to_mcp_tool(op);
+    const char* mapped = map_dsl_op_to_mcp_tool(op, ai_perm_mode);
     if (mapped) {
-        int32_t ms = obj["ms"] | 0;
-        return authorize_tool_for_linter(mapped, auth, now_ms, ms, err_out, err_cap);
+        int32_t ms = obj["ms"] | (obj["dur"] | 0);
+        return authorize_tool_for_linter(mapped, ai_perm_mode, auth, now_ms, ms, err_out, err_cap);
     }
     return true;
 }
 
-bool mcp_tool_check_dsl_json(const char* json_text,
-                             const mcp_user_auth_t* auth,
-                             uint32_t now_ms,
-                             char* err_out,
-                             size_t err_cap) {
+bool mcp_tool_check_dsl_json_mode(const char* json_text,
+                                  uint8_t ai_perm_mode,
+                                  const mcp_user_auth_t* auth,
+                                  uint32_t now_ms,
+                                  char* err_out,
+                                  size_t err_cap) {
     if (err_out && err_cap > 0) err_out[0] = '\0';
     if (!json_text || json_text[0] == '\0') return true;
 
@@ -385,7 +413,8 @@ bool mcp_tool_check_dsl_json(const char* json_text,
     const char* top_tool = doc["mcp_tool"] | (doc["tool"] | "");
     if (top_tool[0] != '\0') {
         int32_t arg_ms = doc["ms"] | 0;
-        if (!authorize_tool_for_linter(top_tool, auth, now_ms, arg_ms, err_out, err_cap)) {
+        if (!authorize_tool_for_linter(top_tool, ai_perm_mode, auth, now_ms,
+                                       arg_ms, err_out, err_cap)) {
             return false;
         }
     }
@@ -402,7 +431,8 @@ bool mcp_tool_check_dsl_json(const char* json_text,
                 tname = o["tool"] | (o["name"] | "");
                 arg_ms = o["ms"] | 0;
             }
-            if (tname && !authorize_tool_for_linter(tname, auth, now_ms, arg_ms, err_out, err_cap)) {
+            if (tname && !authorize_tool_for_linter(tname, ai_perm_mode, auth, now_ms,
+                                                    arg_ms, err_out, err_cap)) {
                 return false;
             }
         }
@@ -412,7 +442,8 @@ bool mcp_tool_check_dsl_json(const char* json_text,
     if (doc["code"].is<JsonArray>()) {
         for (JsonVariant v : doc["code"].as<JsonArray>()) {
             if (!v.is<JsonObject>()) continue;
-            if (!check_dsl_obj_item(v.as<JsonObjectConst>(), "op", auth, now_ms, err_out, err_cap)) {
+            if (!check_dsl_obj_item(v.as<JsonObjectConst>(), "op", ai_perm_mode,
+                                    auth, now_ms, err_out, err_cap)) {
                 return false;
             }
         }
@@ -424,7 +455,8 @@ bool mcp_tool_check_dsl_json(const char* json_text,
             if (!r["then"].is<JsonArray>()) continue;
             for (JsonVariant act : r["then"].as<JsonArray>()) {
                 if (!act.is<JsonObject>()) continue;
-                if (!check_dsl_obj_item(act.as<JsonObjectConst>(), "do", auth, now_ms, err_out, err_cap)) {
+                if (!check_dsl_obj_item(act.as<JsonObjectConst>(), "do", ai_perm_mode,
+                                        auth, now_ms, err_out, err_cap)) {
                     return false;
                 }
             }
@@ -434,12 +466,22 @@ bool mcp_tool_check_dsl_json(const char* json_text,
     return true;
 }
 
-bool mcp_tool_check_app_invoke(const char* app,
-                               const char* action,
-                               mcp_caller_t caller,
-                               const mcp_user_auth_t* auth,
-                               uint32_t now_ms,
-                               mcp_policy_verdict_t* out) {
+bool mcp_tool_check_dsl_json(const char* json_text,
+                             const mcp_user_auth_t* auth,
+                             uint32_t now_ms,
+                             char* err_out,
+                             size_t err_cap) {
+    return mcp_tool_check_dsl_json_mode(json_text, MCP_AI_PERM_STANDARD,
+                                        auth, now_ms, err_out, err_cap);
+}
+
+bool mcp_tool_check_app_invoke_mode(const char* app,
+                                    const char* action,
+                                    mcp_caller_t caller,
+                                    uint8_t ai_perm_mode,
+                                    const mcp_user_auth_t* auth,
+                                    uint32_t now_ms,
+                                    mcp_policy_verdict_t* out) {
     if (!app || !app[0] || !action || !action[0]) {
         set_verdict(out, false, TOOL_TIER_USER_ONLY, MCP_DENY_BAD_ARG,
                     "权限拒绝：app 或 action 不能为空");
@@ -447,5 +489,16 @@ bool mcp_tool_check_app_invoke(const char* app,
     }
     char full_name[64];
     snprintf(full_name, sizeof(full_name), "%.28s.%.28s", app, action);
-    return mcp_tool_authorize(full_name, caller, auth, now_ms, out);
+    return mcp_tool_authorize_mode(full_name, caller, ai_perm_mode,
+                                   auth, now_ms, 0, out);
+}
+
+bool mcp_tool_check_app_invoke(const char* app,
+                               const char* action,
+                               mcp_caller_t caller,
+                               const mcp_user_auth_t* auth,
+                               uint32_t now_ms,
+                               mcp_policy_verdict_t* out) {
+    return mcp_tool_check_app_invoke_mode(app, action, caller, MCP_AI_PERM_STANDARD,
+                                          auth, now_ms, out);
 }

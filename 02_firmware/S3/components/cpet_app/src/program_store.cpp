@@ -3,6 +3,7 @@
  * @brief v2 程序持久化存储实现 (LittleFS 版本环 + 原子换装 + 崩溃回滚)。
  */
 #include "program_store.h"
+#include "utf8_safe.h"
 #ifdef ESP_PLATFORM
 #include "esp_attr.h"
 #define CPET_EXT_BSS EXT_RAM_BSS_ATTR
@@ -126,8 +127,8 @@ bool ProgramStore::install(const char* app_id, const char* json, size_t len,
    * 原为栈上 `SandboxVM::Program prog`（9,408 B）⇒ 编译期即爆栈。
    * 与 run_active 同因同治：static 驻留 BSS，由单一任务串行调用。 */
   static CPET_EXT_BSS SandboxVM::Program prog;
-  if (!sandbox_vm.compile(json, len, prog, err, elen)) return false;
-  strncpy(prog.app_id, app_id, sizeof(prog.app_id) - 1);
+  if (!sandbox_vm.compile_mode(json, len, prog, ai_perm_mode_, err, elen)) return false;
+  cpet_utf8_safe_copy(prog.app_id, sizeof(prog.app_id), app_id);
 
   JsonDocument m;
   load_manifest(m);
@@ -510,6 +511,7 @@ bool ProgramStore::tick(HardwareHal& hal, uint32_t slice_insns) {
      * ⚠️ nullptr = 空操作（行为与以前完全一致），设备侧由 cpet_app_glue 装上。 */
     ctl.app_invoke_sink = app_invoke_sink_;
     ctl.app_invoke_user = app_invoke_user_;
+    ctl.ai_perm_mode = ai_perm_mode_;
 
   SandboxVM::StepStatus st = sandbox_vm.run_slice(run_res_, ctl, slice_insns);
   ++run_ticks_;

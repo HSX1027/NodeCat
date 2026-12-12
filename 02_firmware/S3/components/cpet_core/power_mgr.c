@@ -211,13 +211,23 @@ esp_err_t power_vibrate_pattern(uint8_t pattern, uint8_t level) {
             steps[0] = (vib_step_t){ 450, true };
             count = 1;
             break;
-        case 3: /* TRIPLE: 90ms x 3 */
+        case 3: /* TRIPLE / CELEBRATE: 90ms x 3 */
             steps[0] = (vib_step_t){ 90, true };
             steps[1] = (vib_step_t){ 90, false };
             steps[2] = (vib_step_t){ 90, true };
             steps[3] = (vib_step_t){ 90, false };
             steps[4] = (vib_step_t){ 90, true };
             count = 5;
+            break;
+        case 4: /* HEARTBEAT: 80ms-停90ms-140ms */
+            steps[0] = (vib_step_t){ 80, true };
+            steps[1] = (vib_step_t){ 90, false };
+            steps[2] = (vib_step_t){ 140, true };
+            count = 3;
+            break;
+        case 5: /* TAP: 60ms 轻点 */
+            steps[0] = (vib_step_t){ 60, true };
+            count = 1;
             break;
         case 0: /* SINGLE: 200ms */
         default:

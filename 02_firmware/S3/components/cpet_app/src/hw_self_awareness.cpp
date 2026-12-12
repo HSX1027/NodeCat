@@ -70,7 +70,7 @@ static const char* find_forbidden_raw_hw_op(const char* text) {
     return NULL;
 }
 
-bool hw_linter_check_dsl(const char* json_text, char* err_out, size_t err_cap) {
+bool hw_linter_check_dsl_mode(const char* json_text, uint8_t ai_perm_mode, char* err_out, size_t err_cap) {
     if (err_out && err_cap > 0) err_out[0] = '\0';
     if (!json_text || json_text[0] == '\0') return true;
 
@@ -81,12 +81,13 @@ bool hw_linter_check_dsl(const char* json_text, char* err_out, size_t err_cap) {
             snprintf(err_out, err_cap,
                      "硬件边界拒绝：不可调用裸底层接口 %s（引脚与总线仅作为只读知识暴露，请改用受控动词如 led_set/vibrate/sensor）",
                      raw_op);
+            utf8_trim_incomplete_tail(err_out);
         }
         return false;
     }
 
-    /* 1.5 编译期锁死 MCP 工具权限边界（AI_AUTO vs USER_CONFIRM / USER_ONLY） */
-    if (!mcp_tool_check_dsl_json(json_text, NULL, 0, err_out, err_cap)) {
+    /* 1.5 编译期锁死 MCP 工具权限边界（按 ai_perm_mode 三档鉴权） */
+    if (!mcp_tool_check_dsl_json_mode(json_text, ai_perm_mode, NULL, 0, err_out, err_cap)) {
         return false;
     }
 
@@ -146,11 +147,16 @@ bool hw_linter_check_dsl(const char* json_text, char* err_out, size_t err_cap) {
         if (err_out && err_cap > 0) {
             snprintf(err_out, err_cap,
                      "硬件真实性拒绝：本机没有蜂鸣器也没有扬声器，beep 仅兼容触发震动马达且忽略 freq，无法变调弹奏旋律；触觉节奏请用 vibrate(ms)+wait(ms)，放音乐请用 mp3_ctrl");
+            utf8_trim_incomplete_tail(err_out);
         }
         return false;
     }
 
     return hw_linter_check_canvas_layout(json_text, err_out, err_cap);
+}
+
+bool hw_linter_check_dsl(const char* json_text, char* err_out, size_t err_cap) {
+    return hw_linter_check_dsl_mode(json_text, 1u, err_out, err_cap);
 }
 
 bool hw_linter_check_canvas_layout(const char* json_text, char* err_out, size_t err_cap) {
@@ -190,7 +196,7 @@ bool hw_linter_check_canvas_layout(const char* json_text, char* err_out, size_t 
 
         char bid[20];
         if (o["id"].is<const char*>()) {
-            snprintf(bid, sizeof(bid), "%s", o["id"].as<const char*>());
+            cpet_utf8_safe_copy(bid, sizeof(bid), o["id"].as<const char*>());
         } else if (o["id"].is<int>()) {
             snprintf(bid, sizeof(bid), "%d", o["id"].as<int>());
         } else {
@@ -226,6 +232,7 @@ bool hw_linter_check_canvas_layout(const char* json_text, char* err_out, size_t 
                     snprintf(err_out, err_cap,
                              "canvas 越界: id=%s 超出安全区(%dx%d)",
                              bid, (int)SAFE_W, (int)SAFE_H);
+                    utf8_trim_incomplete_tail(err_out);
                 }
                 return false;
             }
@@ -242,6 +249,7 @@ bool hw_linter_check_canvas_layout(const char* json_text, char* err_out, size_t 
                     snprintf(err_out, err_cap,
                              "canvas 越界: id=%s 超出安全区(%dx%d)",
                              bid, (int)SAFE_W, (int)SAFE_H);
+                    utf8_trim_incomplete_tail(err_out);
                 }
                 return false;
             }
@@ -286,6 +294,7 @@ bool hw_linter_check_canvas_layout(const char* json_text, char* err_out, size_t 
                     snprintf(err_out, err_cap,
                              "canvas 重叠: id=%s 与 id=%s 重叠(请分入上/中/下三区且留间距)",
                              boxes[i].id, boxes[j].id);
+                    utf8_trim_incomplete_tail(err_out);
                 }
                 return false;
             }

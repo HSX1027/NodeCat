@@ -67,6 +67,7 @@ size_t hw_self_awareness_format_live(const hw_live_snapshot_t* snap, char* out, 
  * @param err_cap   err_out 缓冲区容量
  * @return true = 通过硬件真实性检查；false = 存在硬件幻觉或越界调用
  */
+bool hw_linter_check_dsl_mode(const char* json_text, uint8_t ai_perm_mode, char* err_out, size_t err_cap);
 bool hw_linter_check_dsl(const char* json_text, char* err_out, size_t err_cap);
 
 /**

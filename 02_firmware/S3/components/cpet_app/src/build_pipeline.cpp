@@ -5,6 +5,7 @@
 
 #include "build_pipeline.h"
 #include "build_payload.h"
+#include "ai_prompts.h"
 #include "utf8_safe.h"
 #include "hw_self_awareness.h"
 #include "sandbox_vm.h"
@@ -51,6 +52,7 @@ void build_pipeline_init(build_pipeline_ctx_t* ctx) {
     if (!ctx) return;
     memset(ctx, 0, sizeof(*ctx));
     ctx->state = BPIPE_STATE_IDLE;
+    ctx->ai_perm_mode = 1u;
 }
 
 size_t build_pipeline_start(build_pipeline_ctx_t* ctx,
@@ -61,7 +63,7 @@ size_t build_pipeline_start(build_pipeline_ctx_t* ctx,
     if (!ctx || !user_spec || !out_initial_prompt || cap == 0) return 0;
     build_pipeline_init(ctx);
     ctx->state = BPIPE_STATE_GENERATING;
-    snprintf(ctx->user_spec, sizeof(ctx->user_spec), "%s", user_spec);
+    cpet_utf8_safe_copy(ctx->user_spec, sizeof(ctx->user_spec), user_spec);
 
     char kb_ctx[768];
     kb_store_format_prompt_context(kb, user_spec, kb_ctx, sizeof(kb_ctx));
@@ -77,21 +79,23 @@ size_t build_pipeline_start(build_pipeline_ctx_t* ctx,
 }
 
 /* 对通过编译的 DSL 程序执行 64 步沙箱干跑，提前拦截运行期除零、未初始化读取或无 wait 紧循环 */
-static bool dry_run_selftest(const char* dsl_json, char* out_app_id, size_t app_id_cap,
+static bool dry_run_selftest(const char* dsl_json, uint8_t ai_perm_mode,
+                             char* out_app_id, size_t app_id_cap,
                              char* err, size_t err_cap) {
     static EXT_RAM_BSS_ATTR SandboxVM s_vm;
     static EXT_RAM_BSS_ATTR SandboxVM::Program s_prog;
-    if (!s_vm.compile(dsl_json, strlen(dsl_json), s_prog, err, err_cap)) {
+    if (!s_vm.compile_mode(dsl_json, strlen(dsl_json), s_prog, ai_perm_mode, err, err_cap)) {
         return false;
     }
     if (out_app_id && app_id_cap > 0) {
-        snprintf(out_app_id, app_id_cap, "%s", s_prog.app_id[0] ? s_prog.app_id : "skill");
+        cpet_utf8_safe_copy(out_app_id, app_id_cap, s_prog.app_id[0] ? s_prog.app_id : "skill");
     }
 
     DryRunHal hal;
     SandboxVM::RunCtl ctl;
     ctl.prog = &s_prog;
     ctl.hal  = &hal;
+    ctl.ai_perm_mode = ai_perm_mode;
     static CPET_EXT_BSS SandboxVM::Resume s_dry_res;
     memset(&s_dry_res, 0, sizeof(s_dry_res));
     s_dry_res.fault_slot = -1;
@@ -112,6 +116,7 @@ static bool dry_run_selftest(const char* dsl_json, char* out_app_id, size_t app_
             }
             snprintf(err, err_cap, "干跑自检触发运行期故障: %s (slot=%d)",
                      SandboxVM::fault_name(s_dry_res.fault), (int)s_dry_res.fault_slot);
+            utf8_trim_incomplete_tail(err);
             return false;
         }
         if (s_dry_res.elapsed_ms == prev_el) {
@@ -122,6 +127,7 @@ static bool dry_run_selftest(const char* dsl_json, char* out_app_id, size_t app_
     }
     if (slices_without_wait >= 4) {
         snprintf(err, err_cap, "干跑自检拦截紧循环：连续 128 条指令无 wait 让出控制权");
+        utf8_trim_incomplete_tail(err);
         return false;
     }
     return true;
@@ -133,7 +139,8 @@ bpipe_state_t build_pipeline_on_reply(build_pipeline_ctx_t* ctx,
     if (!ctx) return BPIPE_STATE_FAILED;
 
     static EXT_RAM_BSS_ATTR build_payload::Result res;
-    bool ok = build_payload::validate(raw_model_reply ? raw_model_reply : "", "dsl", res);
+    bool ok = build_payload::validate_mode(raw_model_reply ? raw_model_reply : "",
+                                           "dsl", ctx->ai_perm_mode, res);
     if (ok && res.kind == build_payload::Kind::UNSUPPORTED) {
         ctx->state = BPIPE_STATE_UNSUPPORTED;
         return ctx->state;
@@ -141,25 +148,27 @@ bpipe_state_t build_pipeline_on_reply(build_pipeline_ctx_t* ctx,
 
     char dry_err[160] = {0};
     if (ok && (res.kind == build_payload::Kind::DSL || res.kind == build_payload::Kind::RULE)) {
-        if (!hw_linter_check_dsl(res.json, dry_err, sizeof(dry_err))) {
+        if (!hw_linter_check_dsl_mode(res.json, ctx->ai_perm_mode, dry_err, sizeof(dry_err))) {
             ok = false;
             res.ok = false;
-            snprintf(res.error, sizeof(res.error), "%s", dry_err);
+            cpet_utf8_safe_copy(res.error, sizeof(res.error), dry_err);
         }
     }
     if (ok && res.kind == build_payload::Kind::DSL) {
-        if (!dry_run_selftest(res.json, ctx->app_id, sizeof(ctx->app_id), dry_err, sizeof(dry_err))) {
+        if (!dry_run_selftest(res.json, ctx->ai_perm_mode, ctx->app_id, sizeof(ctx->app_id),
+                              dry_err, sizeof(dry_err))) {
             ok = false;
             res.ok = false;
-            snprintf(res.error, sizeof(res.error), "%s", dry_err);
+            cpet_utf8_safe_copy(res.error, sizeof(res.error), dry_err);
         }
     } else if (ok && res.kind == build_payload::Kind::RULE) {
-        snprintf(ctx->app_id, sizeof(ctx->app_id), "rule_skill");
+        cpet_utf8_safe_copy(ctx->app_id, sizeof(ctx->app_id), "rule_skill");
     }
 
     if (ok) {
         snprintf(ctx->verified_json, sizeof(ctx->verified_json), "%.*s",
                  (int)(sizeof(ctx->verified_json) - 1), res.json);
+        utf8_trim_incomplete_tail(ctx->verified_json);
         if (ctx->repair_round > 0 && ctx->first_error[0] != '\0' && kb) {
             kb_store_record_postmortem(kb, ctx->first_error, "已按诊断修正指令参数/栈顺序并通过自检");
         }
@@ -168,10 +177,10 @@ bpipe_state_t build_pipeline_on_reply(build_pipeline_ctx_t* ctx,
     }
 
     /* 编译或干跑失败：记录错误并判断是否还能发起自动修复 */
-    snprintf(ctx->last_error, sizeof(ctx->last_error), "%s",
-             res.error[0] ? res.error : "未知编译/校验错误");
+    cpet_utf8_safe_copy(ctx->last_error, sizeof(ctx->last_error),
+                        res.error[0] ? res.error : "未知编译/校验错误");
     if (ctx->first_error[0] == '\0') {
-        snprintf(ctx->first_error, sizeof(ctx->first_error), "%s", ctx->last_error);
+        cpet_utf8_safe_copy(ctx->first_error, sizeof(ctx->first_error), ctx->last_error);
     }
 
     if (ctx->repair_round >= BUILD_MAX_REPAIR_ROUNDS) {
@@ -182,6 +191,15 @@ bpipe_state_t build_pipeline_on_reply(build_pipeline_ctx_t* ctx,
     ctx->repair_round++;
     ctx->state = BPIPE_STATE_REPAIRING;
     build_payload::build_repair_hint(res, ctx->repair_prompt, sizeof(ctx->repair_prompt));
+    {
+        size_t used = strlen(ctx->repair_prompt);
+        if (used + 1u < sizeof(ctx->repair_prompt)) {
+            cpet_utf8_safe_copy(ctx->repair_prompt + used,
+                                sizeof(ctx->repair_prompt) - used,
+                                ai_prompts::DSL_REPAIR_CHECKLIST);
+            utf8_trim_incomplete_tail(ctx->repair_prompt);
+        }
+    }
     return ctx->state;
 }
 
@@ -268,11 +286,14 @@ bool cpskill_import_verified(const pet_identity_record_t* id,
     }
 
     char err[160] = {0};
-    if (!dry_run_selftest(dsl_json, NULL, 0, err, sizeof(err))) {
+    if (!dry_run_selftest(dsl_json, 1u, NULL, 0, err, sizeof(err))) {
         return false;
     }
 
-    if (out_app_id && app_id_cap > 0) snprintf(out_app_id, app_id_cap, "%s", app_id);
-    if (out_dsl_json && dsl_cap > 0)  snprintf(out_dsl_json, dsl_cap, "%s", dsl_json);
+    if (out_app_id && app_id_cap > 0) cpet_utf8_safe_copy(out_app_id, app_id_cap, app_id);
+    if (out_dsl_json && dsl_cap > 0)  {
+        snprintf(out_dsl_json, dsl_cap, "%s", dsl_json);
+        utf8_trim_incomplete_tail(out_dsl_json);
+    }
     return true;
 }

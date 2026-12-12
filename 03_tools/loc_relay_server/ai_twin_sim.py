@@ -267,7 +267,41 @@ def _wrap_text_lines(draw, text, font, max_w):
                 cur = cand
         if cur or not lines:
             lines.append(cur)
-    return lines[:4]
+    return lines[:6]
+
+
+def _has_ellipsis_truncation(text):
+    s = str(text or "").strip()
+    return ("…" in s) or s.endswith("...")
+
+
+def _condense_short_title(raw_text, fallback="AI 微技能", max_chars=8):
+    s = str(raw_text or "").strip()
+    lp = s.lower()
+    if any(k in lp for k in ("决策", "决定")) and any(k in lp for k in ("摇", "晃", "shake")):
+        return "摇一摇决策器"
+    if any(k in lp for k in ("摇", "晃", "骰", "抽签", "shake", "dice")):
+        return "摇一摇骰子"
+    if any(k in lp for k in ("呼吸", "冥想", "breath")):
+        return "呼吸引导计时"
+    if any(k in lp for k in ("番茄", "倒计时", "计时", "闹钟", "timer")):
+        return "专注番茄钟"
+    if any(k in lp for k in ("温", "湿", "气压", "海拔", "楼层", "环境", "校园", "gps", "仪表", "baro", "campus", "env")):
+        return "环境气象仪"
+
+    for sep in ("，", ",", "。", "；", ";", "：", ":"):
+        if sep in s:
+            s = s.split(sep, 1)[0].strip()
+    for prefix in ("帮我写一个", "帮我做一个", "请帮我写", "请帮我做", "做一个", "写一个", "创建一个", "生成一个"):
+        if s.startswith(prefix):
+            s = s[len(prefix):].strip()
+    for suffix in ("的微技能", "的技能", "微技能", "技能", "小工具", "助手"):
+        if s.endswith(suffix) and len(s) > len(suffix) + 1:
+            s = s[:-len(suffix)].strip()
+    s = s.replace("…", "").replace("...", "").strip()
+    if not s:
+        return fallback[:max_chars]
+    return s[:max_chars]
 
 
 def _render_single_frame(skill, state):
@@ -306,8 +340,7 @@ def _render_single_frame(skill, state):
         if etype in ("hero", "text"):
             text_val = _interp_text(elem.get("text", ""), state)
             fg = _parse_hex_rgb(elem.get("color", COL_TEXT))
-            tier = elem.get("tier", "body")
-            # 纯数字短串且用 num_lg/num_md 时切换高清晰数字字体
+            tier = str(elem.get("tier", "body")).lower()
             font = _get_font(tier)
             with_card = bool(elem.get("with_card", False))
             card_bg = _parse_hex_rgb(elem.get("bg", COL_CARD))
@@ -317,32 +350,47 @@ def _render_single_frame(skill, state):
                 fg_draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=card_bg)
 
             lines = _wrap_text_lines(draw, text_val, font, max(20, w - 12))
-            line_hs = []
-            max_lw = 0
+            line_metrics = []
             for ln in lines:
                 bb = draw.textbbox((0, 0), ln or " ", font=font)
-                lw = bb[2] - bb[0]
+                lw = max(1, bb[2] - bb[0])
                 lh = max(14, bb[3] - bb[1])
-                line_hs.append(lh)
-                max_lw = max(max_lw, lw)
-            total_th = sum(line_hs) + max(0, (len(lines) - 1) * 4)
-            cur_y = y0 + max(0, (h - total_th) // 2)
-            for ln, lh in zip(lines, line_hs):
-                bb = draw.textbbox((0, 0), ln, font=font)
-                lw = bb[2] - bb[0]
-                tx = x0 + max(0, (w - lw) // 2)
-                draw.text((tx, cur_y), ln, fill=fg, font=font)
-                fg_draw.text((tx, cur_y), ln, fill=fg, font=font)
+                line_metrics.append((ln, bb[0], bb[1], lw, lh))
+            total_th = sum(m[4] for m in line_metrics) + max(0, (len(line_metrics) - 1) * 4)
+            cur_y = y0 + (h - total_th) // 2
+
+            g_x0, g_y0, g_x1, g_y1 = None, None, None, None
+            for ln, ox, oy, lw, lh in line_metrics:
+                tx = x0 + (w - lw) // 2
+                draw_x = tx - ox
+                draw_y = cur_y - oy
+                draw.text((draw_x, draw_y), ln, fill=fg, font=font)
+                fg_draw.text((draw_x, draw_y), ln, fill=fg, font=font)
+                real_bb = draw.textbbox((draw_x, draw_y), ln or " ", font=font)
+                g_x0 = real_bb[0] if g_x0 is None else min(g_x0, real_bb[0])
+                g_y0 = real_bb[1] if g_y0 is None else min(g_y0, real_bb[1])
+                g_x1 = real_bb[2] if g_x1 is None else max(g_x1, real_bb[2])
+                g_y1 = real_bb[3] if g_y1 is None else max(g_y1, real_bb[3])
                 cur_y += lh + 4
 
-            eff_x0 = x0 if with_card else max(x0, x0 + (w - max_lw) // 2 - 2)
-            eff_x1 = x1 if with_card else min(x1, eff_x0 + max_lw + 4)
-            eff_y0 = y0 if with_card else max(y0, y0 + (h - total_th) // 2 - 2)
-            eff_y1 = y1 if with_card else min(y1, eff_y0 + total_th + 4)
+            if g_x0 is None:
+                g_x0, g_y0, g_x1, g_y1 = x0, y0, x1, y1
+
+            eff_x0 = min(x0, g_x0) if with_card else (g_x0 - 2)
+            eff_x1 = max(x1, g_x1) if with_card else (g_x1 + 2)
+            eff_y0 = min(y0, g_y0) if with_card else (g_y0 - 2)
+            eff_y1 = max(y1, g_y1) if with_card else (g_y1 + 2)
             boxes.append({
                 "id": eid,
                 "type": etype,
-                "x0": eff_x0, "y0": eff_y0, "x1": eff_x1, "y1": eff_y1,
+                "tier": tier,
+                "x0": int(eff_x0), "y0": int(eff_y0), "x1": int(eff_x1), "y1": int(eff_y1),
+                "decl_box": (x0, y0, x1, y1),
+                "glyph_box": (int(g_x0), int(g_y0), int(g_x1), int(g_y1)),
+                "line_count": len(lines),
+                "text_val": text_val,
+                "truncated_ellipsis": _has_ellipsis_truncation(text_val),
+                "text_overflow_px": max(0, int(g_y1) - y1),
                 "is_backdrop": False,
                 "fg_rgb": fg,
                 "bg_rgb": card_bg if with_card else _parse_hex_rgb(COL_CARD),
@@ -425,16 +473,25 @@ def _render_single_frame(skill, state):
             rad = min(int(elem.get("radius", 20)), w // 2, h // 2)
             draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=bg)
             fg_draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=bg)
-            font = _get_font(elem.get("tier", "body"))
+            btier = str(elem.get("tier", "body")).lower()
+            font = _get_font(btier)
             bb = draw.textbbox((0, 0), label, font=font)
             tw, th = bb[2] - bb[0], bb[3] - bb[1]
-            tx = x0 + max(0, (w - tw) // 2)
-            ty = y0 + max(0, (h - th) // 2)
+            tx = x0 + (w - tw) // 2 - bb[0]
+            ty = y0 + (h - th) // 2 - bb[1]
             draw.text((tx, ty), label, fill=fg, font=font)
+            real_bb = draw.textbbox((tx, ty), label or " ", font=font)
             boxes.append({
                 "id": eid,
                 "type": etype,
-                "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                "tier": btier,
+                "x0": min(x0, int(real_bb[0])), "y0": min(y0, int(real_bb[1])),
+                "x1": max(x1, int(real_bb[2])), "y1": max(y1, int(real_bb[3])),
+                "decl_box": (x0, y0, x1, y1),
+                "line_count": 1,
+                "text_val": label,
+                "truncated_ellipsis": _has_ellipsis_truncation(label),
+                "text_overflow_px": max(0, int(real_bb[2]) - x1, int(real_bb[3]) - y1),
                 "is_backdrop": False,
                 "fg_rgb": fg,
                 "bg_rgb": bg,
@@ -556,15 +613,19 @@ def _call_external_vlm(sheet_bytes, prompt_text):
     payload = {
         "model": model,
         "temperature": 0.1,
-        "max_tokens": 400,
+        "max_tokens": 500,
         "messages": [
             {
                 "role": "system",
                 "content": (
-                    "你是 CyberPet (410x502, R=112 圆角 AMOLED) 视觉 UI 质检官。"
-                    "请检查 3 帧拼图：1) 是否被黑色 R=112 四角遮罩裁切；2) 是否存在文字重叠/撞车；"
-                    "3) 深底可读性与对比度；4) Frame 0 与 Frame 1 触发后是否有明显交互变化。"
-                    '只输出 JSON：{"passed":bool,"score":0-100,"issues":["..."],"hints":["..."]}。'
+                    "你是 CyberPet (410x502, R=112 圆角 AMOLED, 280x456 居中安全区) 视觉 UI 质检官。"
+                    "请逐项审查 3 帧拼图（Frame 0 初始 / Frame 1 触发 / Frame 2 极值）："
+                    "1) 是否撞入黑色 R=112 四角盲区或屏幕外；"
+                    "2) 是否存在元素/文字重叠（特别检查标题折行下边是否压到 arc/orb 或数字重叠）；"
+                    "3) 是否存在按钮/文字溢出或骑跨圆角卡片底边线；"
+                    "4) 标题是否粗暴截断成 '…' 或折成多行（要求 ≤8 汉字单行）；"
+                    "5) 深底对比度与 Frame 0 vs Frame 1 交互变化。"
+                    '只输出 JSON：{"passed":bool,"score":0-100,"issues":["包含具体元素与像素定位"],"hints":["包含精确坐标/字数修改建议"]}。'
                 ),
             },
             {
@@ -599,7 +660,7 @@ def _call_external_vlm(sheet_bytes, prompt_text):
 
 
 def critique_frames(render_res, prompt_text=""):
-    """确定性像素/几何自检 + 可选多模态 VLM 联合评审，返回 score / passed / issues / hints。"""
+    """确定性真实像素包围盒自检 + 可选多模态 VLM 联合评审，返回 score / passed / issues / hints。"""
     issues = []
     hints = []
     score = 100
@@ -616,6 +677,7 @@ def critique_frames(render_res, prompt_text=""):
         hints.append(hint)
 
     for f_idx, boxes in enumerate(render_res["boxes"]):
+        card_boxes = [b for b in boxes if b.get("type") == "card"]
         fg_boxes = [b for b in boxes if not b["is_backdrop"]]
         for b in fg_boxes:
             eid = b["id"]
@@ -628,7 +690,7 @@ def critique_frames(render_res, prompt_text=""):
                     "Frame %d 元素 [%s] 超出 410x502 屏幕边界 (%d,%d..%d,%d)" % (
                         f_idx, eid, b["x0"], b["y0"], b["x1"], b["y1"]
                     ),
-                    "将 [%s] 收缩到 [22..388, 48..454] 安全区内部" % eid,
+                    "将 [%s] 收缩到 [24..386, 52..436] 安全区内部" % eid,
                 )
 
             # 2. R=112 物理圆角裁切检查（采样四角包络点）
@@ -659,7 +721,64 @@ def critique_frames(render_res, prompt_text=""):
                     "将 [%s] 前景色提高为高对比亮色（如 #F8FAFC 或 #38BDF8）" % eid,
                 )
 
-        # 4. 前景元素 AABB 重叠（字压字 / 组件碰撞）
+            # 4. 标题粗暴截断 / 多行溢出检查（基于真实 PIL textbbox）
+            is_title_like = (
+                b.get("tier") == "title"
+                or "title" in eid.lower()
+                or "hdr" in eid.lower()
+            )
+            if is_title_like and (
+                b.get("truncated_ellipsis")
+                or b.get("line_count", 1) >= 2
+                or b.get("text_overflow_px", 0) > 2
+            ):
+                _add_issue(
+                    "title_truncation",
+                    eid,
+                    20,
+                    "Frame %d 标题 [%s] 存在截断或折行溢出 (%d 行, 底越界 %d px, \"%s\")" % (
+                        f_idx, eid, b.get("line_count", 1), b.get("text_overflow_px", 0), b.get("text_val", "")
+                    ),
+                    "将标题 [%s] 精简至 ≤8 个汉字单行显示，严禁直接照抄长 prompt 或带 '…' 截断" % eid,
+                )
+
+            # 5. 卡片容器溢出检查（包含底部骑跨卡片底边线）
+            if card_boxes:
+                card = card_boxes[0]
+                ov_bot = b["y1"] - card["y1"]
+                ov_top = card["y0"] - b["y0"]
+                ov_left = card["x0"] - b["x0"]
+                ov_right = b["x1"] - card["x1"]
+                # 若元素整体原本就在卡片区域内/附近（而非故意独立放到卡片外部的顶部/底部悬浮条），或其边框骑跨/超出卡片边界，严判溢出
+                straddles_or_inside = not (b["y1"] < card["y0"] - 4 or b["y0"] > card["y1"] + 4)
+                if ov_bot > 0 and b["y0"] < card["y1"] + 4:
+                    _add_issue(
+                        "card_overflow",
+                        eid,
+                        25,
+                        "Frame %d [%s] 底边 y=%d 溢出/骑跨卡片 [%s] 底边 y=%d 达 %d px" % (
+                            f_idx, eid, b["y1"], card["id"], card["y1"], ov_bot
+                        ),
+                        "将 [%s] 上移至少 %d px（保留 ≥10px 内边距）或扩高卡片 [%s] 至 h>=%d" % (
+                            eid, ov_bot + 10, card["id"], (b["y1"] - card["y0"]) + 10
+                        ),
+                    )
+                elif straddles_or_inside and (ov_top > 0 or ov_left > 0 or ov_right > 0):
+                    max_ov = max(ov_top, ov_left, ov_right)
+                    _add_issue(
+                        "card_overflow",
+                        eid,
+                        25,
+                        "Frame %d [%s](%d,%d..%d,%d) 溢出卡片 [%s](%d,%d..%d,%d) %d px" % (
+                            f_idx, eid, b["x0"], b["y0"], b["x1"], b["y1"],
+                            card["id"], card["x0"], card["y0"], card["x1"], card["y1"], max_ov
+                        ),
+                        "将 [%s] 收缩到卡片 [%s] 内边距范围 [%d..%d, %d..%d]" % (
+                            eid, card["id"], card["x0"] + 8, card["x1"] - 8, card["y0"] + 8, card["y1"] - 10
+                        ),
+                    )
+
+        # 6. 前景元素真实像素 AABB 重叠（字压字 / 标题压圆环 / 组件碰撞）
         for i in range(len(fg_boxes)):
             for j in range(i + 1, len(fg_boxes)):
                 a, b = fg_boxes[i], fg_boxes[j]
@@ -667,16 +786,23 @@ def critique_frames(render_res, prompt_text=""):
                 iy0 = max(a["y0"], b["y0"])
                 ix1 = min(a["x1"], b["x1"])
                 iy1 = min(a["y1"], b["y1"])
-                if (ix1 - ix0) > 4 and (iy1 - iy0) > 4:
+                ov_w = ix1 - ix0
+                ov_h = iy1 - iy0
+                if ov_w > 2 and ov_h > 2:
                     pair_key = "%s+%s" % (a["id"], b["id"])
+                    top_e, bot_e = (a, b) if a["y0"] <= b["y0"] else (b, a)
                     _add_issue(
                         "overlap",
                         pair_key,
                         25,
-                        "Frame %d [%s] 与 [%s] 发生视觉重叠 (%d×%d px)" % (
-                            f_idx, a["id"], b["id"], ix1 - ix0, iy1 - iy0
+                        "Frame %d [%s](y=%d..%d) 与 [%s](y=%d..%d) 发生视觉重叠 (%d×%d px，垂直重叠 %d px)" % (
+                            f_idx, top_e["id"], top_e["y0"], top_e["y1"],
+                            bot_e["id"], bot_e["y0"], bot_e["y1"],
+                            ov_w, ov_h, ov_h
                         ),
-                        "拉开 [%s] 与 [%s] 的垂直间距，保持至少 10px 留白" % (a["id"], b["id"]),
+                        "%s 下边界 y=%d 与 %s 上边界 y=%d 重叠 %d px，请精简标题或将 %s 下移至少 %d px 保持 ≥10px 间距" % (
+                            top_e["id"], top_e["y1"], bot_e["id"], bot_e["y0"], ov_h, bot_e["id"], ov_h + 10
+                        ),
                     )
 
     # 5. 跨帧触发像素变化（验证 Frame 0 vs Frame 1 真有状态变化）
@@ -721,26 +847,105 @@ def critique_frames(render_res, prompt_text=""):
     }
 
 
+LLM_SYSTEM_PROMPT_V2 = (
+    "你是 CyberPet revA3 嵌入式微技能工程师。为 410x502 AMOLED 圆角屏 (R=112，居中 280x456 逻辑安全区) "
+    "生成声明式 DSL 2.0 JSON（严格只输出 JSON）。\n"
+    "1. 顶层字段: format='cpet-dsl', version=2, name, state, events{on_tap/on_shake/on_tick/on_key1:[...]}, elements[...]。\n"
+    "2. 安全区与防截断硬预算:\n"
+    "   - card 背景框: x=24, y=52, w=362, h=340 (即 x=24..386, y=52..392)，严禁碰撞四角 R=112 盲区。\n"
+    "   - 标题 hero(tier='title'): x=44, y=62, w=322, h=32，必须 ≤8 个汉字单行显示；严禁直接照抄长 prompt，严禁出现 '…' 截断！\n"
+    "   - 副标题/提示 text(tier='body'): ≤12 个汉字；按钮 button label: ≤6 个汉字。\n"
+    "   - 卡片内垂直间距预算: 相邻元素纵向间距 >=10px，最底部按钮底边 y+h <= card.y+card.h-12（严禁骑跨卡片底边线）。\n"
+    "3. 完整 skill_canvas_fx 与传感动作:\n"
+    "   - elements type 支持: card | hero | text | arc (val_var/stroke_px) | bar (val_var) | orb (glow_var) | button。\n"
+    "   - arc 圆环若放在标题下方，需与标题保持 >=10px，数字读数优先独立排在圆环下方避免描边压字。\n"
+    "   - events op 支持: inc, dec, set, toggle, rand(min,max), vibrate(ms,level), led(rgb,ms), a2dp, fmt。\n"
+    "4. 三档权限与安全红线: 严禁生成任何 USER_ONLY 工具/指令 (pmic_raw_0x22, power_off, pin_modify, nvs_erase, "
+    "export_keys, usbmsc, net_wifi_config, bt_pair_config, raw_hw_access, music.set_playlist, music.current_track, "
+    "gallery.delete, gallery.import, voice.transcribe) 或把屏幕亮度/背光设为 0。"
+)
+
+
+def format_pixel_repair_feedback(critique, twin_report=None):
+    """生成结构化像素级修复反馈（真实包围盒重叠、底边溢出、截断与 BoardTwin 硬件激励回执）。"""
+    lines = []
+    if critique:
+        lines.append("视觉评分: %s/100 (passed=%s)" % (critique.get("score"), critique.get("passed")))
+        for it in critique.get("issues") or []:
+            lines.append("- [%s/%s] %s" % (it.get("code"), it.get("element"), it.get("message")))
+        for h in critique.get("hints") or []:
+            lines.append("  建议: %s" % h)
+    if isinstance(twin_report, dict) and twin_report:
+        periph = twin_report.get("peripherals_triggered") or {}
+        lines.append(
+            "BoardTwin 硬件激励回执: hw_passed=%s, pixel_changed=%s (diff=%.4f), "
+            "stimuli=%s, motor=%s, led=%s, imu_shakes=%s, security_violations=%s" % (
+                twin_report.get("hw_stimuli_passed"),
+                twin_report.get("pixel_changed"),
+                float(twin_report.get("pixel_diff_ratio", 0.0)),
+                twin_report.get("stimuli_injected"),
+                periph.get("dldo1_motor_events"),
+                periph.get("ws2812_led_events"),
+                periph.get("imu_shakes"),
+                twin_report.get("security_violations"),
+            )
+        )
+    return "\n".join(lines)
+
+
+def _call_external_llm_repair(skill, critique, prompt_text, twin_report=None):
+    api_key = os.environ.get("LLM_API_KEY", "").strip()
+    api_url = os.environ.get("LLM_API_URL", "").strip()
+    if not api_key or not api_url:
+        return None
+    model = os.environ.get("LLM_MODEL", "deepseek-chat").strip()
+    feedback = format_pixel_repair_feedback(critique, twin_report=twin_report)
+    user_msg = (
+        "原始需求: %s\n\n当前候选 DSL:\n%s\n\n像素级质检与硬件回执:\n%s\n\n"
+        "请严格按建议修复所有重叠、溢出、截断与事件绑定问题，只输出修复后的完整 JSON。"
+    ) % (prompt_text, json.dumps(skill, ensure_ascii=False), feedback)
+    req = urllib.request.Request(
+        api_url,
+        data=json.dumps({
+            "model": model,
+            "temperature": 0.1,
+            "max_tokens": 1100,
+            "messages": [
+                {"role": "system", "content": LLM_SYSTEM_PROMPT_V2},
+                {"role": "user", "content": user_msg},
+            ],
+        }, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        raw_txt = data["choices"][0]["message"]["content"]
+        s, e = raw_txt.find("{"), raw_txt.rfind("}")
+        if s != -1 and e > s:
+            obj = json.loads(raw_txt[s : e + 1])
+            if isinstance(obj, dict) and isinstance(obj.get("elements"), list):
+                return obj
+    except Exception:
+        return None
+    return None
+
+
 def generate_initial_skill(prompt_text):
     """内置默认 DSL 2.0 生成器（未配外网 LLM 时也可直接生成结构化微技能）；若配 LLM_API_KEY 则调真 LLM。"""
     api_key = os.environ.get("LLM_API_KEY", "").strip()
     api_url = os.environ.get("LLM_API_URL", "").strip()
     if api_key and api_url:
         model = os.environ.get("LLM_MODEL", "deepseek-chat").strip()
-        sys_prompt = (
-            "为 CyberPet (410x502, R=112 圆角 AMOLED) 生成 DSL 2.0 微技能 JSON（仅输出 JSON）。"
-            "字段: format='cpet-dsl', version=2, name, state, events{on_tap:[...]}, "
-            "elements[{id,type(card|hero|text|arc|bar|orb|button),x,y,w,h,text,tier,color,bg,fg,val_var,glow_var,label}]。"
-            "必须避开 R=112 四角，中心安全卡片 x=24..386, y=56..406。"
-        )
         req = urllib.request.Request(
             api_url,
             data=json.dumps({
                 "model": model,
                 "temperature": 0.2,
-                "max_tokens": 900,
+                "max_tokens": 1000,
                 "messages": [
-                    {"role": "system", "content": sys_prompt},
+                    {"role": "system", "content": LLM_SYSTEM_PROMPT_V2},
                     {"role": "user", "content": prompt_text},
                 ],
             }, ensure_ascii=False).encode("utf-8"),
@@ -760,30 +965,66 @@ def generate_initial_skill(prompt_text):
             pass
 
     p = str(prompt_text or "微技能").strip()
-    is_timer = any(k in p for k in ("番茄", "倒计时", "计时", "闹钟", "timer"))
-    is_env = any(k in p for k in ("温", "湿", "气压", "环境", "仪表"))
-    title = (p[:12] + "…") if len(p) > 12 else (p or "AI 微技能")
+    lp = p.lower()
+    is_shake = any(k in lp for k in ("摇", "晃", "骰", "抽签", "shake", "dice"))
+    is_timer = any(k in lp for k in ("番茄", "倒计时", "计时", "闹钟", "timer"))
+    is_env = any(k in lp for k in ("温", "湿", "气压", "海拔", "楼层", "环境", "校园", "gps", "位置", "仪表", "baro", "campus", "env"))
+    title = _condense_short_title(p, fallback="AI 微技能", max_chars=8)
+
+    if is_shake:
+        return {
+            "format": "cpet-dsl",
+            "version": 2,
+            "name": "ai_shake_dice",
+            "state": {"dice": 1, "rolls": 0, "pct": 16, "note": "摇一摇或点击决策"},
+            "events": {
+                "on_shake": [
+                    {"op": "rand", "var": "dice", "min": 1, "max": 6},
+                    {"op": "inc", "var": "rolls", "by": 1},
+                    {"op": "inc", "var": "pct", "by": 28},
+                    {"op": "vibrate", "ms": 120, "level": 2},
+                    {"op": "led", "rgb": COL_CYAN, "ms": 400},
+                    {"op": "set", "var": "note", "val": "摇晃结果已锁定"},
+                ],
+                "on_tap": [
+                    {"op": "rand", "var": "dice", "min": 1, "max": 6},
+                    {"op": "inc", "var": "rolls", "by": 1},
+                    {"op": "inc", "var": "pct", "by": 28},
+                    {"op": "vibrate", "ms": 80, "level": 1},
+                    {"op": "set", "var": "note", "val": "点击结果已锁定"},
+                ],
+            },
+            "elements": [
+                {"id": "bg_card", "type": "card", "x": 24, "y": 52, "w": 362, "h": 340, "bg": COL_CARD, "border": COL_BORDER},
+                {"id": "title_lbl", "type": "hero", "x": 44, "y": 62, "w": 322, "h": 32, "text": title, "tier": "title", "color": COL_CYAN},
+                {"id": "dice_lbl", "type": "hero", "x": 115, "y": 112, "w": 180, "h": 60, "text": "{dice}", "tier": "num_lg", "color": COL_TEXT},
+                {"id": "roll_bar", "type": "bar", "x": 54, "y": 190, "w": 302, "h": 18, "val_var": "pct", "color": COL_MINT},
+                {"id": "note_lbl", "type": "text", "x": 44, "y": 230, "w": 322, "h": 36, "text": "{note}", "tier": "body", "color": COL_SECOND},
+                {"id": "btn_roll", "type": "button", "x": 85, "y": 318, "w": 240, "h": 46, "label": "摇一摇 / 再试", "bg": COL_CYAN, "fg": "#052028"},
+            ],
+        }
 
     if is_timer:
         return {
             "format": "cpet-dsl",
             "version": 2,
             "name": "ai_focus_timer",
-            "state": {"min": 25, "sec": 0, "pct": 30, "active": 0, "status": "点击开始专注"},
+            "state": {"min": 25, "sec": 0, "pct": 30, "active": 0, "status": "点击开始节奏"},
             "events": {
                 "on_tap": [
                     {"op": "toggle", "var": "active"},
                     {"op": "inc", "var": "pct", "by": 35},
-                    {"op": "set", "var": "status", "val": "专注计时中…"},
+                    {"op": "vibrate", "ms": 80, "level": 1},
+                    {"op": "set", "var": "status", "val": "呼吸引导中"},
                 ]
             },
             "elements": [
-                {"id": "bg_card", "type": "card", "x": 24, "y": 54, "w": 362, "h": 346, "bg": COL_CARD, "border": COL_BORDER},
-                {"id": "title_lbl", "type": "hero", "x": 58, "y": 64, "w": 294, "h": 36, "text": title, "tier": "title", "color": COL_CYAN},
-                {"id": "ring_pct", "type": "arc", "x": 125, "y": 110, "w": 160, "h": 160, "val_var": "pct", "color": COL_CYAN, "stroke_px": 10},
-                {"id": "time_lbl", "type": "hero", "x": 110, "y": 158, "w": 190, "h": 58, "text": "{min:02}:{sec:02}", "tier": "num_lg", "color": COL_TEXT},
-                {"id": "sub_lbl", "type": "text", "x": 44, "y": 286, "w": 322, "h": 34, "text": "{status}", "tier": "body", "color": COL_SECOND},
-                {"id": "btn_go", "type": "button", "x": 85, "y": 334, "w": 240, "h": 48, "label": "开始 / 暂停", "bg": COL_CYAN, "fg": "#052028"},
+                {"id": "bg_card", "type": "card", "x": 24, "y": 52, "w": 362, "h": 340, "bg": COL_CARD, "border": COL_BORDER},
+                {"id": "title_lbl", "type": "hero", "x": 44, "y": 62, "w": 322, "h": 32, "text": title, "tier": "title", "color": COL_CYAN},
+                {"id": "ring_pct", "type": "arc", "x": 147, "y": 106, "w": 116, "h": 116, "val_var": "pct", "color": COL_CYAN, "stroke_px": 10},
+                {"id": "time_lbl", "type": "hero", "x": 115, "y": 232, "w": 180, "h": 44, "text": "{min:02}:{sec:02}", "tier": "num_md", "color": COL_TEXT},
+                {"id": "sub_lbl", "type": "text", "x": 44, "y": 284, "w": 322, "h": 30, "text": "{status}", "tier": "body", "color": COL_SECOND},
+                {"id": "btn_go", "type": "button", "x": 85, "y": 326, "w": 240, "h": 46, "label": "开始 / 暂停", "bg": COL_CYAN, "fg": "#052028"},
             ],
         }
 
@@ -798,15 +1039,17 @@ def generate_initial_skill(prompt_text):
                     {"op": "inc", "var": "temp", "by": 2},
                     {"op": "inc", "var": "pct", "by": 20},
                     {"op": "toggle", "var": "active"},
+                    {"op": "vibrate", "ms": 80, "level": 1},
+                    {"op": "led", "rgb": COL_MINT, "ms": 350},
                 ]
             },
             "elements": [
-                {"id": "bg_card", "type": "card", "x": 24, "y": 54, "w": 362, "h": 346, "bg": COL_CARD, "border": COL_BORDER},
-                {"id": "title_lbl", "type": "hero", "x": 58, "y": 64, "w": 294, "h": 36, "text": title, "tier": "title", "color": COL_MINT},
-                {"id": "orb_live", "type": "orb", "x": 173, "y": 112, "w": 64, "h": 64, "glow_var": "active", "color": COL_MINT},
-                {"id": "val_lbl", "type": "hero", "x": 52, "y": 188, "w": 306, "h": 54, "text": "{temp}°C · 湿度 {hum}%", "tier": "num_md", "color": COL_TEXT},
-                {"id": "hum_bar", "type": "bar", "x": 54, "y": 266, "w": 302, "h": 18, "val_var": "pct", "color": COL_MINT},
-                {"id": "btn_refresh", "type": "button", "x": 90, "y": 324, "w": 230, "h": 48, "label": "刷新采样", "bg": COL_MINT, "fg": "#052018"},
+                {"id": "bg_card", "type": "card", "x": 24, "y": 52, "w": 362, "h": 340, "bg": COL_CARD, "border": COL_BORDER},
+                {"id": "title_lbl", "type": "hero", "x": 44, "y": 62, "w": 322, "h": 32, "text": title, "tier": "title", "color": COL_MINT},
+                {"id": "orb_live", "type": "orb", "x": 173, "y": 110, "w": 64, "h": 64, "glow_var": "active", "color": COL_MINT},
+                {"id": "val_lbl", "type": "hero", "x": 52, "y": 188, "w": 306, "h": 48, "text": "{temp}°C · 湿度 {hum}%", "tier": "num_md", "color": COL_TEXT},
+                {"id": "hum_bar", "type": "bar", "x": 54, "y": 256, "w": 302, "h": 18, "val_var": "pct", "color": COL_MINT},
+                {"id": "btn_refresh", "type": "button", "x": 90, "y": 318, "w": 230, "h": 46, "label": "刷新采样", "bg": COL_MINT, "fg": "#052018"},
             ],
         }
 
@@ -820,27 +1063,29 @@ def generate_initial_skill(prompt_text):
                 {"op": "inc", "var": "count", "by": 1},
                 {"op": "inc", "var": "pct", "by": 25},
                 {"op": "toggle", "var": "active"},
+                {"op": "vibrate", "ms": 80, "level": 1},
+                {"op": "led", "rgb": COL_CYAN, "ms": 350},
                 {"op": "set", "var": "note", "val": "已记录一次互动!"},
             ]
         },
         "elements": [
-            {"id": "bg_card", "type": "card", "x": 24, "y": 54, "w": 362, "h": 346, "bg": COL_CARD, "border": COL_BORDER},
-            {"id": "title_lbl", "type": "hero", "x": 58, "y": 66, "w": 294, "h": 36, "text": title, "tier": "title", "color": COL_CYAN},
-            {"id": "count_lbl", "type": "hero", "x": 95, "y": 120, "w": 220, "h": 64, "text": "{count}", "tier": "num_lg", "color": COL_TEXT},
-            {"id": "prog_bar", "type": "bar", "x": 54, "y": 204, "w": 302, "h": 18, "val_var": "pct", "color": COL_CYAN},
-            {"id": "note_lbl", "type": "text", "x": 44, "y": 246, "w": 322, "h": 42, "text": "{note}", "tier": "body", "color": COL_SECOND},
-            {"id": "btn_act", "type": "button", "x": 85, "y": 324, "w": 240, "h": 48, "label": "点我触发 +1", "bg": COL_CYAN, "fg": "#062129"},
+            {"id": "bg_card", "type": "card", "x": 24, "y": 52, "w": 362, "h": 340, "bg": COL_CARD, "border": COL_BORDER},
+            {"id": "title_lbl", "type": "hero", "x": 44, "y": 62, "w": 322, "h": 32, "text": title, "tier": "title", "color": COL_CYAN},
+            {"id": "count_lbl", "type": "hero", "x": 95, "y": 112, "w": 220, "h": 60, "text": "{count}", "tier": "num_lg", "color": COL_TEXT},
+            {"id": "prog_bar", "type": "bar", "x": 54, "y": 190, "w": 302, "h": 18, "val_var": "pct", "color": COL_CYAN},
+            {"id": "note_lbl", "type": "text", "x": 44, "y": 230, "w": 322, "h": 36, "text": "{note}", "tier": "body", "color": COL_SECOND},
+            {"id": "btn_act", "type": "button", "x": 85, "y": 318, "w": 240, "h": 46, "label": "点我触发 +1", "bg": COL_CYAN, "fg": "#062129"},
         ],
     }
 
 
-def apply_deterministic_repairs(skill, critique):
-    """根据视觉批注确定性修正圆角越界、元素重叠、低对比度和无事件响应问题。"""
+def apply_deterministic_repairs(skill, critique, prompt_text=""):
+    """根据视觉批注确定性修正圆角越界、标题截断、卡片溢出、元素重叠、低对比度和无事件响应问题。"""
     fixed = copy.deepcopy(skill)
     elements = fixed.get("elements") or []
     issue_codes = {it["code"] for it in critique.get("issues", [])}
 
-    # 1. 先确保所有元素转换为明确像素坐标并修复对比度与圆角越界
+    # 1. 先确保所有元素转换为明确像素坐标并修复对比度、标题截断与圆角越界
     for elem in elements:
         if not isinstance(elem, dict):
             continue
@@ -848,7 +1093,6 @@ def apply_deterministic_repairs(skill, critique):
         w = min(SCREEN_W - 44, max(24, x1 - x0))
         h = min(SCREEN_H - 96, max(16, y1 - y0))
         y0 = max(52, min(SCREEN_H - 52 - h, y0))
-        # 按元素上下边界查 R=112 安全宽度并居中回缩
         lx_top, rx_top = safe_x_bounds_for_y(y0, CORNER_R)
         lx_bot, rx_bot = safe_x_bounds_for_y(y0 + h, CORNER_R)
         safe_l = max(24, lx_top + 6, lx_bot + 6)
@@ -866,6 +1110,19 @@ def apply_deterministic_repairs(skill, critique):
         elem["h"] = int(h)
 
         etype = str(elem.get("type", "")).lower()
+        eid = str(elem.get("id", "")).lower()
+        is_title_like = (
+            str(elem.get("tier", "")).lower() == "title"
+            or "title" in eid
+            or "hdr" in eid
+        )
+        if etype in ("hero", "text") and is_title_like and "title_truncation" in issue_codes:
+            src_txt = prompt_text or elem.get("text", "")
+            elem["text"] = _condense_short_title(src_txt, fallback="AI 微技能", max_chars=8)
+            elem["h"] = min(max(30, elem["h"]), 36)
+            elem["w"] = min(avail_w, max(elem["w"], min(322, avail_w)))
+            elem["x"] = max(safe_l, min(safe_r - elem["w"], (SCREEN_W - elem["w"]) // 2))
+
         if etype in ("hero", "text") and "low_contrast" in issue_codes:
             fg = _parse_hex_rgb(elem.get("color", COL_TEXT))
             if _contrast_ratio(fg, _parse_hex_rgb(COL_CARD)) < 3.5:
@@ -874,30 +1131,56 @@ def apply_deterministic_repairs(skill, critique):
             elem["bg"] = COL_CYAN
             elem["fg"] = "#052028"
 
-    # 2. 纵向消解前景元素重叠（按 y 从上往下顺序顺排，保证 >= 12 px 间隙）
+    card_elem = next((e for e in elements if isinstance(e, dict) and str(e.get("type", "")).lower() == "card"), None)
     fg_elems = [e for e in elements if isinstance(e, dict) and str(e.get("type", "")).lower() != "card"]
     fg_elems.sort(key=lambda e: (e["y"], e["x"]))
-    cur_y = 60
+
+    # 2. 卡片边界与纵向间距统一重排（消除 overlap 与 card_overflow，保持 >=10px 间距与底边留白）
+    y_top = (card_elem["y"] + 10) if card_elem is not None else 60
+    max_bottom = 436
+    gap = 10
+    total_fg_h = sum(e["h"] for e in fg_elems) + max(0, (len(fg_elems) - 1) * gap)
+    avail_h = max_bottom - y_top - 12
+
+    if total_fg_h > avail_h and fg_elems:
+        gap = 8
+        total_fg_h = sum(e["h"] for e in fg_elems) + max(0, (len(fg_elems) - 1) * gap)
+        if total_fg_h > avail_h:
+            excess = total_fg_h - avail_h
+            for e in fg_elems:
+                if excess <= 0:
+                    break
+                et = str(e.get("type", "")).lower()
+                min_h = 38 if et == "button" else (84 if et == "arc" else (28 if et in ("text", "hero") else 14))
+                can_cut = max(0, e["h"] - min_h)
+                cut = min(can_cut, excess)
+                if cut > 0:
+                    e["h"] -= cut
+                    if et == "arc":
+                        e["w"] = min(e["w"], e["h"])
+                        e["x"] = max(24, (SCREEN_W - e["w"]) // 2)
+                    excess -= cut
+
+    cur_y = y_top
     for e in fg_elems:
-        if e["y"] < cur_y:
-            e["y"] = cur_y
-        # 若底部压线则整体微缩高度以留白
-        if e["y"] + e["h"] > 442:
-            e["y"] = max(52, 442 - e["h"])
+        e["y"] = int(cur_y)
         lx_t, rx_t = safe_x_bounds_for_y(e["y"], CORNER_R)
         lx_b, rx_b = safe_x_bounds_for_y(e["y"] + e["h"], CORNER_R)
-        sl = max(24, lx_t + 6, lx_b + 6)
-        sr = min(SCREEN_W - 24, rx_t - 6, rx_b - 6)
-        e["w"] = min(e["w"], max(40, sr - sl))
-        e["x"] = max(sl, min(sr - e["w"], e["x"]))
-        cur_y = e["y"] + e["h"] + 12
+        sl = max((card_elem["x"] + 8) if card_elem else 24, lx_t + 6, lx_b + 6)
+        sr = min((card_elem["x"] + card_elem["w"] - 8) if card_elem else (SCREEN_W - 24), rx_t - 6, rx_b - 6)
+        e["w"] = int(min(e["w"], max(40, sr - sl)))
+        e["x"] = int(max(sl, min(sr - e["w"], e["x"])))
+        cur_y = e["y"] + e["h"] + gap
 
-    # 3. 补足交互事件响应（若 Frame 0/1 无视觉差异，确保至少有一个前景组件绑定了实际会被 events 修改的变量，并具足够视觉像素跨度）
+    # 3. 补足交互事件响应（确保自动加入的进度条也在卡片安全边界内）
     if "no_visual_change" in issue_codes:
         state = fixed.setdefault("state", {})
         events = fixed.setdefault("events", {})
         if not events.get("on_tap"):
-            events["on_tap"] = [{"op": "inc", "var": "pct", "by": 35}]
+            events["on_tap"] = [
+                {"op": "inc", "var": "pct", "by": 35},
+                {"op": "vibrate", "ms": 80, "level": 1},
+            ]
         mutated_vars = {
             str(op.get("var", "")).strip()
             for ev_list in events.values()
@@ -930,15 +1213,14 @@ def apply_deterministic_repairs(skill, critique):
                     cur_t = str(target_txt.get("text", "进度"))
                     target_txt["text"] = ("%s ({%s}%%)" % (cur_t, mv)) if mv == "pct" else ("%s · {%s}" % (cur_t, mv))
 
-            # 若仅文字插值像素变化不足或尚无进度/指示组件，追加一条安全区内的 bar 让交互状态一眼可见
-            if not has_gauge_bound and cur_y + 20 <= 436:
+            if not has_gauge_bound and cur_y + 20 <= max_bottom:
                 lx_t, rx_t = safe_x_bounds_for_y(cur_y, CORNER_R)
                 lx_b, rx_b = safe_x_bounds_for_y(cur_y + 18, CORNER_R)
-                sl = max(44, lx_t + 12, lx_b + 12)
-                sr = min(SCREEN_W - 44, rx_t - 12, rx_b - 12)
+                sl = max((card_elem["x"] + 16) if card_elem else 44, lx_t + 12, lx_b + 12)
+                sr = min((card_elem["x"] + card_elem["w"] - 16) if card_elem else (SCREEN_W - 44), rx_t - 12, rx_b - 12)
                 bw = max(80, min(302, sr - sl))
                 bx = sl + max(0, (sr - sl - bw) // 2)
-                elements.append({
+                new_bar = {
                     "id": "auto_prog_bar",
                     "type": "bar",
                     "x": int(bx),
@@ -947,14 +1229,30 @@ def apply_deterministic_repairs(skill, critique):
                     "h": 18,
                     "val_var": mv,
                     "color": COL_CYAN,
-                })
+                }
+                elements.append(new_bar)
+                fg_elems.append(new_bar)
+                cur_y += 18 + gap
+
+    # 4. 确保 card 底部完整包裹所有前景组件并保留 >=12px 内边距（且 card 自身不撞 R=112）
+    if card_elem is not None and fg_elems:
+        needed_bot = max(e["y"] + e["h"] for e in fg_elems) + 12
+        max_card_bot = min(444, SCREEN_H - 52)
+        if needed_bot > (card_elem["y"] + card_elem["h"]):
+            card_elem["h"] = int(min(max_card_bot, needed_bot) - card_elem["y"])
+        lx_t, rx_t = safe_x_bounds_for_y(card_elem["y"], CORNER_R)
+        lx_b, rx_b = safe_x_bounds_for_y(card_elem["y"] + card_elem["h"], CORNER_R)
+        csl = max(24, lx_t + 4, lx_b + 4)
+        csr = min(SCREEN_W - 24, rx_t - 4, rx_b - 4)
+        card_elem["x"] = int(max(csl, card_elem["x"]))
+        card_elem["w"] = int(min(card_elem["w"], max(80, csr - card_elem["x"])))
 
     return fixed
 
 
 def run_twin_sim_loop(prompt_text, out_dir=None, generator_fn=None, max_rounds=2, progress_cb=None):
     """
-    执行完整“云端 1:1 孪生渲染 -> 视觉批判 -> 最多 2 轮自修”闭环。
+    执行完整“云端 1:1 孪生渲染 -> 真实包围盒+VLM视觉批判 -> 最多 2 轮自修”闭环。
     返回 dict(ok, skill_bundle, bundle_bytes, round_count, score, passed, issues, sheet_path, frame_paths, history)。
     """
     gen_fn = generator_fn or generate_initial_skill
@@ -981,6 +1279,7 @@ def run_twin_sim_loop(prompt_text, out_dir=None, generator_fn=None, max_rounds=2
             "score": crit["score"],
             "passed": crit["passed"],
             "issues": crit["issues"],
+            "hints": crit["hints"],
             "sheet_path": r_res["sheet_path"],
         })
 
@@ -993,7 +1292,8 @@ def run_twin_sim_loop(prompt_text, out_dir=None, generator_fn=None, max_rounds=2
         if crit["passed"] or rnd >= max_rounds:
             break
 
-        candidate = apply_deterministic_repairs(candidate, crit)
+        repaired = _call_external_llm_repair(candidate, crit, prompt_text)
+        candidate = repaired if repaired is not None else apply_deterministic_repairs(candidate, crit, prompt_text=prompt_text)
 
     raw_bytes = json.dumps(best_bundle, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(raw_bytes) > MAX_SKILL_BUNDLE_BYTES:

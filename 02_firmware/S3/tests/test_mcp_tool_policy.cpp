@@ -283,6 +283,57 @@ int main(void) {
     CHECK(!mcp_tool_check_mode("sensor_read", MCP_CALLER_AI, 99),
           "无效 ai_perm_mode Fail-Closed 拒绝");
 
+    /* 10. 新增硬件控制工具 × 三档权限矩阵 + DSL/VM 模式透传 */
+    const char* new_ai_auto_tools[] = { "haptic_pattern", "rgb_led_set" };
+    for (size_t i = 0; i < sizeof(new_ai_auto_tools) / sizeof(new_ai_auto_tools[0]); ++i) {
+        CHECK(!mcp_tool_check_mode(new_ai_auto_tools[i], MCP_CALLER_AI, MCP_AI_PERM_MINIMAL),
+              "MINIMAL(0) 拒绝新增主动硬件控制 (haptic_pattern/rgb_led_set)");
+        CHECK(mcp_tool_check_mode(new_ai_auto_tools[i], MCP_CALLER_AI, MCP_AI_PERM_STANDARD),
+              "STANDARD(1) 放行 AI_AUTO 新增硬件控制 (haptic_pattern/rgb_led_set)");
+        CHECK(mcp_tool_check_mode(new_ai_auto_tools[i], MCP_CALLER_AI, MCP_AI_PERM_CREATIVE),
+              "CREATIVE(2) 放行 AI_AUTO 新增硬件控制");
+    }
+
+    const char* new_confirm_tools[] = {
+        "display_brightness", "audio_control", "imu_mode_set", "baro_calibrate"
+    };
+    for (size_t i = 0; i < sizeof(new_confirm_tools) / sizeof(new_confirm_tools[0]); ++i) {
+        const char* t = new_confirm_tools[i];
+        CHECK(!mcp_tool_check_mode(t, MCP_CALLER_AI, MCP_AI_PERM_MINIMAL),
+              "MINIMAL(0) 拒绝 USER_CONFIRM 硬件工具");
+        CHECK(!mcp_tool_check_mode(t, MCP_CALLER_AI, MCP_AI_PERM_STANDARD),
+              "STANDARD(1) 无令牌拒绝 USER_CONFIRM 硬件工具");
+        mcp_user_auth_t tok_n = {true, t, "tok-hw-confirm", 500, 5000};
+        CHECK(mcp_tool_authorize_mode(t, MCP_CALLER_AI, MCP_AI_PERM_STANDARD,
+                                      &tok_n, 1000, 0, &v) && v.allowed,
+              "STANDARD(1) 携带显式令牌放行 USER_CONFIRM 硬件工具");
+        CHECK(mcp_tool_check_mode(t, MCP_CALLER_AI, MCP_AI_PERM_CREATIVE),
+              "CREATIVE(2) 自动放行 USER_CONFIRM 硬件工具");
+    }
+
+    /* 编译期 DSL 与运行期 VM 的 ai_perm_mode 透传检查 */
+    const char* dsl_led = "{\"app_id\":\"t_led\",\"code\":[{\"op\":\"led_set\",\"color\":[0,255,0]}]}";
+    CHECK(!mcp_tool_check_dsl_json_mode(dsl_led, MCP_AI_PERM_MINIMAL, NULL, 0, err, sizeof(err)),
+          "DSL 扫描在 MINIMAL(0) 拦截硬件灯效");
+    CHECK(mcp_tool_check_dsl_json_mode(dsl_led, MCP_AI_PERM_STANDARD, NULL, 0, err, sizeof(err)),
+          "DSL 扫描在 STANDARD(1) 放行安全灯效");
+    const char* dsl_bright = "{\"app_id\":\"t_br\",\"code\":[{\"op\":\"display_brightness\",\"brightness\":120}]}";
+    CHECK(!mcp_tool_check_dsl_json_mode(dsl_bright, MCP_AI_PERM_STANDARD, NULL, 0, err, sizeof(err)),
+          "DSL 扫描在 STANDARD(1) 无令牌拦截 display_brightness");
+    CHECK(mcp_tool_check_dsl_json_mode(dsl_bright, MCP_AI_PERM_CREATIVE, NULL, 0, err, sizeof(err)),
+          "DSL 扫描在 CREATIVE(2) 放行 display_brightness");
+
+    /* SandboxVM 运行期 ai_perm_mode=MINIMAL 拦截非只读 app_invoke (music.play) */
+    snprintf(prog.strings[0], sizeof(prog.strings[0]), "music");
+    snprintf(prog.strings[1], sizeof(prog.strings[1]), "play");
+    ctl.ai_perm_mode = MCP_AI_PERM_MINIMAL;
+    sink_ctx.calls = 0;
+    SandboxVM::Resume res3;
+    SandboxVM::StepStatus st3 = vm.run_slice(res3, ctl, 32);
+    CHECK(st3 == SandboxVM::STEP_FAULT && res3.fault == SandboxVM::FAULT_NOT_AUTHORIZED &&
+          sink_ctx.calls == 0,
+          "SandboxVM 运行期 MINIMAL(0) 拦截 music.play 报 FAULT_NOT_AUTHORIZED");
+
     printf("========================================\n");
     printf("结果: %d 通过 / %d 失败\n", s_pass, s_fail);
     printf("========================================\n");

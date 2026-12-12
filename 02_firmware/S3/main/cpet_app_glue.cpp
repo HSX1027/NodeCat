@@ -1036,6 +1036,7 @@ static void nvs_save_baro_p0(float p0) {
 /* ── IMU 按需高速模式门控（技能运行态 20Hz，待机/其他页 1Hz 节能） ── */
 extern "C" void cpet_imu_shake_tick(uint32_t now_ms);
 static bool s_imu_fast_on = false;
+static bool s_ai_imu_fast_pin = false;
 static void cpet_set_imu_fast(bool on) {
     if (on == s_imu_fast_on) return;
     if (!hspi_master_ready() || s_pico_prog_active || usb_msc_is_active()) return;
@@ -1459,7 +1460,7 @@ static std::atomic<bool> s_audio_msc_hold{false};
 static SemaphoreHandle_t s_audio_wake_sem = NULL;
 
 static void utf8_safe_copy(char* dst, size_t cap, const char* src) {
-    (void)cpet_utf8_sanitize_copy(dst, cap, src, true);
+    (void)cpet_utf8_safe_copy(dst, cap, src);
 }
 
 static const char* music_prefs_path(void) {
@@ -3229,6 +3230,7 @@ static void lvgl_cb_setting_set_ai_perm(uint8_t mode, void* user_data) {
     cpet_config_t* cfg = config_store_global();
     if (!cfg) return;
     cfg->ai_perm_mode = mode;
+    program_store.set_ai_perm_mode(mode);
     nvs_save_cfg_json(cfg);
     s_lvgl_dirty = true;
     ESP_LOGI(TAG, "[AI-PERM] 切换权限档位 -> %u (%s)",
@@ -4600,6 +4602,380 @@ extern "C" void cpet_save_cfg_nvs(void) {
     nvs_save_cfg_json(config_store_global());
 }
 
+/* ── AI 三档权限硬件控制统一调度器（全部过 mcp_tool_authorize_mode，USER_ONLY 100% Fail-Closed）── */
+extern "C" bool cpet_exec_mcp_hw_tool(const char* tool_json,
+                                      mcp_caller_t caller,
+                                      const mcp_user_auth_t* auth,
+                                      char* out_msg,
+                                      size_t msg_cap) {
+    if (out_msg && msg_cap) out_msg[0] = '\0';
+    if (!tool_json || !tool_json[0]) return false;
+
+    JsonDocument tdoc;
+    if (deserializeJson(tdoc, tool_json) != DeserializationError::Ok || !tdoc.is<JsonObject>()) {
+        if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "硬件工具参数 JSON 解析失败");
+        return false;
+    }
+
+    const char* tool = tdoc["tool"] | (tdoc["name"] | "");
+    cpet_config_t* cfg = config_store_global();
+    const uint8_t pm = (cfg && cfg->ai_perm_mode <= 2u) ? cfg->ai_perm_mode : MCP_AI_PERM_STANDARD;
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+    const int32_t arg_param = tdoc["ms"] | (tdoc["brightness"] | (tdoc["level"] | 0));
+
+    mcp_policy_verdict_t verdict = {};
+    if (!mcp_tool_authorize_mode(tool, caller, pm, auth, now_ms, arg_param, &verdict)) {
+        ESP_LOGW(TAG, "[AI-PERM] 工具拦截 tool=%s mode=%u code=%d reason=%s",
+                 tool, (unsigned)pm, (int)verdict.code, verdict.reason);
+        if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "%s", verdict.reason);
+        return false;
+    }
+
+    if (strcmp(tool, "display_brightness") == 0) {
+        int br = tdoc["brightness"] | (tdoc["level"] | (tdoc["val"] | 160));
+        if (br < 20) br = 20;   /* 硬物理下限 20 防黑屏失联 */
+        if (br > 255) br = 255;
+        (void)amoled_set_brightness((uint8_t)br);
+        if (cfg) {
+            cfg->brightness = (uint8_t)br;
+            nvs_save_cfg_json(cfg);
+        }
+        s_lvgl_dirty = true;
+        ESP_LOGI(TAG, "[AI-HW] display_brightness -> %d", br);
+        if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "屏幕亮度已调至 %d", br);
+        return true;
+    }
+
+    if (strcmp(tool, "haptic_pattern") == 0) {
+        const char* pat = tdoc["pattern"] | "tap";
+        uint8_t pat_id = 5u; /* tap */
+        if (strcmp(pat, "double") == 0) pat_id = 1u;
+        else if (strcmp(pat, "alert") == 0) pat_id = 2u;
+        else if (strcmp(pat, "celebrate") == 0) pat_id = 3u;
+        else if (strcmp(pat, "heartbeat") == 0) pat_id = 4u;
+        const uint8_t lvl = (cfg && cfg->poke_fx.vib_level <= 2u) ? cfg->poke_fx.vib_level : 1u;
+        if (HardwareHal* h = cpet_hal()) {
+            h->vibrate_pattern(pat_id, lvl);
+        } else {
+            (void)power_vibrate_pattern(pat_id, lvl);
+        }
+        ESP_LOGI(TAG, "[AI-HW] haptic_pattern -> %s (id=%u, lvl=%u)", pat, (unsigned)pat_id, (unsigned)lvl);
+        if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "已触发震动节奏: %.24s", pat);
+        return true;
+    }
+
+    if (strcmp(tool, "rgb_led_set") == 0) {
+        if (cfg && !cfg->led_enabled) {
+            if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "灯效总开关已关闭");
+            return false;
+        }
+        int r = 0, g = 0, b = 0;
+        if (tdoc["color"].is<JsonArrayConst>() && tdoc["color"].as<JsonArrayConst>().size() >= 3) {
+            JsonArrayConst arr = tdoc["color"].as<JsonArrayConst>();
+            r = arr[0] | 0; g = arr[1] | 0; b = arr[2] | 0;
+        } else if (!tdoc["rgb"].isNull()) {
+            uint32_t raw = tdoc["rgb"] | 0u;
+            r = (int)((raw >> 16) & 0xFFu);
+            g = (int)((raw >> 8) & 0xFFu);
+            b = (int)(raw & 0xFFu);
+        } else {
+            r = tdoc["r"] | 0; g = tdoc["g"] | 0; b = tdoc["b"] | 0;
+        }
+        auto clamp255 = [](int v) -> int { return (v < 0) ? 0 : ((v > 255) ? 255 : v); };
+        r = clamp255(r);
+        g = clamp255(g);
+        b = clamp255(b);
+        int bri = tdoc["brightness"] | (tdoc["level"] | 100);
+        if (bri < 0) bri = 0;
+        if (bri > 100) bri = 100;
+        /* 硬亮度上限：WS2812 单通道最多放行 50% (128/255) 占空比，防止刺眼/过流 */
+        const uint8_t sr = (uint8_t)((r * bri) / 200);
+        const uint8_t sg = (uint8_t)((g * bri) / 200);
+        const uint8_t sb = (uint8_t)((b * bri) / 200);
+        const uint32_t rgb24 = ((uint32_t)sr << 16) | ((uint32_t)sg << 8) | (uint32_t)sb;
+        int dur_ms = tdoc["ms"] | 0;
+        if (dur_ms < 0) dur_ms = 0;
+        if (dur_ms > 5000) dur_ms = 5000;
+        if (HardwareHal* h = cpet_hal()) {
+            if (dur_ms > 0) h->led_pulse(rgb24, (uint16_t)dur_ms);
+            else h->led_set(rgb24);
+        }
+        ESP_LOGI(TAG, "[AI-HW] rgb_led_set -> #%06lX (bri=%d%% ms=%d)",
+                 (unsigned long)rgb24, bri, dur_ms);
+        if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "RGB 灯光已设置 (#%06lX)", (unsigned long)rgb24);
+        return true;
+    }
+
+    if (strcmp(tool, "audio_control") == 0) {
+        const char* act = tdoc["action"] | (tdoc["cmd"] | "toggle");
+        if (!tdoc["volume"].isNull() || strcmp(act, "volume") == 0 || strcmp(act, "vol") == 0) {
+            int vol = tdoc["volume"] | (tdoc["val"] | (int)s_music_vol);
+            if (vol < 0) vol = 0;
+            if (vol > 100) vol = 100;
+            s_music_vol = (uint8_t)vol;
+            audioplay::audio_out.set_volume(s_music_vol);
+            if (HardwareHal* h = cpet_hal()) h->a2dp_volume(s_music_vol);
+            music_sync_ui();
+            ui_pages_render_invalidate();
+            ESP_LOGI(TAG, "[AI-HW] audio_control volume -> %u%%", (unsigned)s_music_vol);
+            if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "音量已调至 %u%%", (unsigned)s_music_vol);
+            return true;
+        }
+        if (strcmp(act, "next") == 0) {
+            on_ui_music_action(UI_MUSIC_ACT_NEXT, 0, nullptr);
+        } else if (strcmp(act, "prev") == 0) {
+            on_ui_music_action(UI_MUSIC_ACT_PREV, 0, nullptr);
+        } else if (strcmp(act, "play") == 0) {
+            const audioplay::State st = audioplay::audio_out.state();
+            if (st != audioplay::State::PLAYING && st != audioplay::State::STALLED) {
+                on_ui_music_action(UI_MUSIC_ACT_PLAY_PAUSE, 0, nullptr);
+            }
+        } else if (strcmp(act, "pause") == 0) {
+            const audioplay::State st = audioplay::audio_out.state();
+            if (st == audioplay::State::PLAYING || st == audioplay::State::STALLED) {
+                on_ui_music_action(UI_MUSIC_ACT_PLAY_PAUSE, 0, nullptr);
+            }
+        } else {
+            on_ui_music_action(UI_MUSIC_ACT_PLAY_PAUSE, 0, nullptr);
+        }
+        ESP_LOGI(TAG, "[AI-HW] audio_control action -> %s", act);
+        if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "已执行音乐控制: %.24s", act);
+        return true;
+    }
+
+    if (strcmp(tool, "imu_mode_set") == 0) {
+        const bool fast = (tdoc["fast"] | false) ||
+                          (tdoc["imu_fast"] | false) ||
+                          ((tdoc["hz"] | 1) >= 10);
+        s_ai_imu_fast_pin = fast;
+        cpet_set_imu_fast(program_store.running() || s_ai_imu_fast_pin);
+        ESP_LOGI(TAG, "[AI-HW] imu_mode_set -> %s", fast ? "20Hz" : "1Hz");
+        if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "IMU 采样已切至 %s", fast ? "20Hz" : "1Hz");
+        return true;
+    }
+
+    if (strcmp(tool, "baro_calibrate") == 0) {
+        int floor_i = tdoc["floor"] | 1;
+        if (floor_i == 0 || floor_i < -5 || floor_i > 30) {
+            if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "楼层无效，需在 -5..30 且非 0");
+            return false;
+        }
+        float p_hpa = s_baro_floor.last_p_hpa;
+        if (!baro_floor_pressure_valid(p_hpa)) {
+            if (HardwareHal* hb = cpet_hal()) {
+                p_hpa = (float)hb->sensor_read(SensorId::PRESSURE) / 100.0f;
+            }
+        }
+        if (!baro_floor_calibrate(&s_baro_floor, p_hpa, (int8_t)floor_i, now_ms)) {
+            if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "气压无效，无法标定楼层");
+            return false;
+        }
+        nvs_save_baro_p0(s_baro_floor.p0_hpa);
+        if (loc_share_is_initialized()) {
+            loc_share_set_floor(s_baro_floor.current_floor);
+        }
+        s_radar_cache_dirty = true;
+        s_lvgl_dirty = true;
+        ESP_LOGI(TAG, "[AI-HW] baro_calibrate %dF -> p0=%.2f hPa",
+                 floor_i, (double)s_baro_floor.p0_hpa);
+        if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "已完成 %dF 气压标定", floor_i);
+        return true;
+    }
+
+    if (out_msg && msg_cap) snprintf(out_msg, msg_cap, "工具暂未绑定本地执行器: %.24s", tool);
+    return false;
+}
+
+static bool finish_build_install_and_launch(const char* app_id,
+                                            const char* user_spec,
+                                            uint32_t cur_ver,
+                                            char* out_reason,
+                                            size_t reason_cap) {
+    char err[128] = {0};
+    if (!program_store.install(app_id, s_bpipe.verified_json,
+                               strlen(s_bpipe.verified_json), err, sizeof(err))) {
+        if (out_reason && reason_cap) utf8_safe_copy(out_reason, reason_cap, err);
+        utf8_safe_copy(s_ide_build_status, sizeof(s_ide_build_status), "[试验功能] 安装写入失败");
+        s_lvgl_dirty = true;
+        return false;
+    }
+    const uint32_t new_ver = cur_ver + 1u;
+    (void)shared_mem_record_app_event(
+        &s_memory_store,
+        (cur_ver == 0u) ? APP_EVT_CREATED : APP_EVT_EDITED,
+        app_id, app_id, new_ver, user_spec);
+    cpet_save_memory_and_cfg();
+
+    if (!program_store.running() &&
+        program_store.launch(app_id, *cpet_hal(), nullptr)) {
+        (void)app_scheduler_start_fg(&s_sched, app_id);
+        utf8_safe_copy(s_ui_pages_model.fg_skill_id,
+                       sizeof(s_ui_pages_model.fg_skill_id), app_id);
+        portENTER_CRITICAL(&s_stage_mux);
+        stage_reset_locked(true, app_id);
+        portEXIT_CRITICAL(&s_stage_mux);
+    }
+    snprintf(s_ide_build_status, sizeof(s_ide_build_status),
+             "[试验功能] %s v%u 已就绪", app_id, (unsigned)new_ver);
+    utf8_trim_incomplete_tail(s_ide_build_status);
+    ide_mark_skills_dirty();
+    s_lvgl_dirty = true;
+    return true;
+}
+
+static bool is_safe_job_id(const char* s) {
+    if (!s || !s[0]) return false;
+    size_t n = 0;
+    for (; s[n] && n < 64u; ++n) {
+        const char c = s[n];
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return n > 0 && s[n] == '\0';
+}
+
+/* 云端数字孪生 AI 造功能优先通道：POST /v1/ai/build_job -> 1.5s 短轮询 GET -> 本地沙箱校验；
+ * 任一环节 429/503/404/不可达/校验未过时返回 false，由调用方无缝回退到本地直连 DeepSeek。 */
+static bool try_cloud_twin_build(const char* app_id,
+                                 const char* user_spec,
+                                 uint8_t pm,
+                                 uint32_t cur_ver,
+                                 bool trace,
+                                 char* out_reason,
+                                 size_t reason_cap,
+                                 bool* out_bpipe_touched) {
+    if (out_bpipe_touched) *out_bpipe_touched = false;
+    char relay_url[LOC_URL_MAX] = {0};
+    if (!loc_share_get_server_url(relay_url, sizeof(relay_url)) || relay_url[0] == '\0') {
+        return false;
+    }
+    size_t ulen = strlen(relay_url);
+    while (ulen > 0 && relay_url[ulen - 1] == '/') {
+        relay_url[--ulen] = '\0';
+    }
+    if (ulen == 0) return false;
+
+    auto trace_msg = [trace](const char* msg) {
+        printf("%s\n", msg);
+        if (trace) cpet_build_trace_ui(msg);
+    };
+
+    const char* dev_id = loc_share_get_device_id();
+    const char* dev_tok = loc_share_get_device_token();
+    const cpet_config_t* cfg = config_store_global();
+    const char* eff_id = (dev_id && dev_id[0]) ? dev_id : (cfg ? cfg->pet_id : "");
+
+    char post_url[LOC_URL_MAX + 32];
+    snprintf(post_url, sizeof(post_url), "%s/v1/ai/build_job", relay_url);
+
+    JsonDocument jreq;
+    jreq["device_id"] = eff_id;
+    jreq["device_token"] = dev_tok ? dev_tok : "";
+    jreq["app_id"] = app_id;
+    jreq["prompt"] = user_spec;
+    jreq["ai_perm_mode"] = (int)pm;
+    String job_body, post_resp;
+    serializeJson(jreq, job_body);
+
+    trace_msg("[云端孪生 1/4] 提交 410x502 数字孪生构建任务...");
+    int post_st = 0;
+    if (!net_proxy.http_request("POST", post_url, "{\"Content-Type\":\"application/json\"}",
+                                job_body.c_str(), post_resp, &post_st, 15000) ||
+        (post_st != 200 && post_st != 202)) {
+        if (post_st == 429) {
+            trace_msg("[云端孪生] 云端限额已满(429)，无缝切换本地生成...");
+        } else if (post_st == 503) {
+            trace_msg("[云端孪生] 云端队列繁忙(503)，无缝切换本地生成...");
+        } else {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "[云端孪生] 服务暂不可用(%d)，无缝回退本地生成...", post_st);
+            trace_msg(msg);
+        }
+        return false;
+    }
+
+    JsonDocument pdoc_init;
+    if (deserializeJson(pdoc_init, post_resp) != DeserializationError::Ok) {
+        trace_msg("[云端孪生] 任务回执解析失败，回退本地生成...");
+        return false;
+    }
+    const char* job_id = pdoc_init["job_id"] | "";
+    if (!is_safe_job_id(job_id)) {
+        trace_msg("[云端孪生] 缺少有效 job_id，回退本地生成...");
+        return false;
+    }
+
+    char poll_url[LOC_URL_MAX + 96];
+    snprintf(poll_url, sizeof(poll_url), "%s/v1/ai/build_job/%s", relay_url, job_id);
+
+    int err_streak = 0;
+    for (int poll = 0; poll < 30; ++poll) {
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        String poll_resp;
+        int poll_st = 0;
+        if (!net_proxy.http_request("GET", poll_url, "{\"Accept\":\"application/json\"}",
+                                    nullptr, poll_resp, &poll_st, 10000)) {
+            if (poll_st == 404 || poll_st == 429 || poll_st == 503 || poll_st == 401 || ++err_streak >= 3) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "[云端孪生] 轮询中断(%d)，回退本地生成...", poll_st);
+                trace_msg(msg);
+                return false;
+            }
+            continue;
+        }
+        err_streak = 0;
+
+        JsonDocument pdoc;
+        if (deserializeJson(pdoc, poll_resp) != DeserializationError::Ok) {
+            continue;
+        }
+        const char* status = pdoc["status"] | "";
+        const char* stage_msg = pdoc["stage_msg"] | "";
+        int stage = pdoc["stage"] | 0;
+        if (stage_msg[0]) {
+            char line[128];
+            snprintf(line, sizeof(line), "[云端孪生 %d/4] %.88s",
+                     (stage >= 1 && stage <= 4) ? stage : 2, stage_msg);
+            utf8_trim_incomplete_tail(line);
+            trace_msg(line);
+        } else if (stage == 2) {
+            trace_msg("[云端孪生 2/4] 410x502 渲染自检...");
+        } else if (stage == 3) {
+            trace_msg("[云端孪生 3/4] 视觉自动调优...");
+        }
+
+        if (strcmp(status, "done") == 0) {
+            String dsl_str;
+            JsonVariantConst dsl_v = pdoc["s3_dsl_json"];
+            if (dsl_v.is<const char*>()) {
+                dsl_str = dsl_v.as<const char*>();
+            } else if (dsl_v.is<JsonObjectConst>()) {
+                serializeJson(dsl_v, dsl_str);
+            }
+            if (dsl_str.length() == 0) {
+                trace_msg("[云端孪生] 返回空 DSL，回退本地生成...");
+                return false;
+            }
+            trace_msg("[Build 3/4] 云端孪生产物送入本地沙箱校验...");
+            if (out_bpipe_touched) *out_bpipe_touched = true;
+            const bpipe_state_t st = build_pipeline_on_reply(&s_bpipe, &s_kb_store, dsl_str.c_str());
+            if (st == BPIPE_STATE_READY) {
+                trace_msg("[Build 4/4] 安装并启动云端孪生应用...");
+                return finish_build_install_and_launch(app_id, user_spec, cur_ver, out_reason, reason_cap);
+            }
+            trace_msg("[云端孪生] 产物未通过本地安全校验，自动回退本地生成...");
+            return false;
+        }
+        if (strcmp(status, "failed") == 0 || strcmp(status, "error") == 0) {
+            trace_msg("[云端孪生] 云端构建未通过，自动回退本地生成...");
+            return false;
+        }
+    }
+    trace_msg("[云端孪生] 等待超时，自动回退本地生成...");
+    return false;
+}
+
 /* ── v0.17.0：自编程 2.0 闭环管线设备侧执行入口 ── */
 extern "C" bool cpet_run_build_pipeline(const char* app_id, const char* user_spec,
                                         char* out_reason, size_t reason_cap) {
@@ -4613,8 +4989,8 @@ extern "C" bool cpet_run_build_pipeline(const char* app_id, const char* user_spe
         printf("[AI] 全局开关已关闭 (AI OFF)，已拦截自编程请求\n");
         return false;
     }
+    const uint8_t pm = (cfg && cfg->ai_perm_mode <= 2u) ? cfg->ai_perm_mode : MCP_AI_PERM_STANDARD;
     {
-        const uint8_t pm = (cfg && cfg->ai_perm_mode <= 2u) ? cfg->ai_perm_mode : MCP_AI_PERM_STANDARD;
         if (pm == MCP_AI_PERM_MINIMAL || !mcp_tool_check_mode("canvas_draw", MCP_CALLER_AI, pm)) {
             if (out_reason && reason_cap) {
                 snprintf(out_reason, reason_cap, "极简模式禁止 AI 自编程，请在设置中切换到「标准」或「创造」");
@@ -4644,6 +5020,7 @@ extern "C" bool cpet_run_build_pipeline(const char* app_id, const char* user_spe
         va_start(ap, fmt);
         vsnprintf(buf, sizeof(buf), fmt, ap);
         va_end(ap);
+        utf8_trim_incomplete_tail(buf);
         printf("%s\n", buf);
         cpet_build_trace_ui(buf);
     };
@@ -4683,7 +5060,20 @@ extern "C" bool cpet_run_build_pipeline(const char* app_id, const char* user_spe
         if (out_reason && reason_cap) snprintf(out_reason, reason_cap, "自编程提示词构造失败");
         return false;
     }
-    strncpy(s_bpipe.app_id, app_id, sizeof(s_bpipe.app_id) - 1);
+    utf8_safe_copy(s_bpipe.app_id, sizeof(s_bpipe.app_id), app_id);
+    s_bpipe.ai_perm_mode = pm;
+
+    bool cloud_touched_bpipe = false;
+    if (try_cloud_twin_build(app_id, user_spec, pm, cur_ver, trace,
+                             out_reason, reason_cap, &cloud_touched_bpipe)) {
+        return true;
+    }
+    if (cloud_touched_bpipe) {
+        (void)build_pipeline_start(&s_bpipe, &s_kb_store, user_spec, prompt_buf, sizeof(prompt_buf));
+        utf8_safe_copy(s_bpipe.app_id, sizeof(s_bpipe.app_id), app_id);
+        s_bpipe.ai_perm_mode = pm;
+    }
+
     if (build_mem_prompt[0]) {
         snprintf(full_build_prompt, sizeof(full_build_prompt), "%s\n%s",
                  build_mem_prompt, prompt_buf);
@@ -4720,41 +5110,12 @@ extern "C" bool cpet_run_build_pipeline(const char* app_id, const char* user_spe
         bpipe_state_t st = build_pipeline_on_reply(&s_bpipe, &s_kb_store, content.c_str());
         if (st == BPIPE_STATE_READY) {
             emit_trace("[Build 4/4] 安装并启动应用 (%s)...", app_id);
-            char err[128] = {0};
-            if (!program_store.install(app_id, s_bpipe.verified_json,
-                                       strlen(s_bpipe.verified_json), err, sizeof(err))) {
-                if (out_reason && reason_cap) snprintf(out_reason, reason_cap, "%s", err);
-                utf8_safe_copy(s_ide_build_status, sizeof(s_ide_build_status), "[试验功能] 安装写入失败");
-                s_lvgl_dirty = true;
-                return false;
-            }
-            const uint32_t new_ver = cur_ver + 1u;
-            (void)shared_mem_record_app_event(
-                &s_memory_store,
-                (cur_ver == 0u) ? APP_EVT_CREATED : APP_EVT_EDITED,
-                app_id, app_id, new_ver, user_spec);
-            cpet_save_memory_and_cfg();
-
-            if (!program_store.running() &&
-                program_store.launch(app_id, *cpet_hal(), nullptr)) {
-                (void)app_scheduler_start_fg(&s_sched, app_id);
-                strncpy(s_ui_pages_model.fg_skill_id, app_id,
-                        sizeof(s_ui_pages_model.fg_skill_id) - 1);
-                portENTER_CRITICAL(&s_stage_mux);
-                stage_reset_locked(true, app_id);
-                portEXIT_CRITICAL(&s_stage_mux);
-            }
-            /* 试验功能预期管理人设 */
-            snprintf(s_ide_build_status, sizeof(s_ide_build_status),
-                     "[试验功能] %s v%u 已就绪", app_id, (unsigned)new_ver);
-            ide_mark_skills_dirty();
-            s_lvgl_dirty = true;
-            return true;
+            return finish_build_install_and_launch(app_id, user_spec, cur_ver, out_reason, reason_cap);
         }
         if (st == BPIPE_STATE_UNSUPPORTED || st == BPIPE_STATE_FAILED) {
             if (out_reason && reason_cap) {
-                snprintf(out_reason, reason_cap, "%s",
-                         s_bpipe.last_error[0] ? s_bpipe.last_error : "自编程超出能力或修复未通过");
+                utf8_safe_copy(out_reason, reason_cap,
+                               s_bpipe.last_error[0] ? s_bpipe.last_error : "自编程超出能力或修复未通过");
             }
             /* 试验功能预期管理人设 */
             utf8_safe_copy(s_ide_build_status, sizeof(s_ide_build_status), "[试验功能] 超出能力范围");
@@ -5094,6 +5455,12 @@ extern "C" bool cpet_chat_turn_ex(const char* user_msg, char* out_say, size_t sa
             char p_hint[160] = {0};
             (void)cpet_run_ai_painter(env->web_tool[0] ? env->web_tool : nullptr,
                                       env->draw, p_hint, sizeof(p_hint));
+        }
+        if (env->tool_call[0] != '\0') {
+            char t_msg[160] = {0};
+            if (!cpet_exec_mcp_hw_tool(env->tool_call, MCP_CALLER_AI, nullptr, t_msg, sizeof(t_msg)) && t_msg[0]) {
+                chat_model_push(false, t_msg);
+            }
         }
     }
 
@@ -5925,6 +6292,9 @@ extern "C" void cpet_app_begin(void* hal_ptr) {
     /* v0.8.83：把 app_invoke 的执行汇点接进装载层。
      * ⚠️ 不接的话 `app_invoke` 仍是**空操作却报成功**（见上面那个函数）。 */
     program_store.set_app_invoke_sink(app_invoke_sink_dispatch, nullptr);
+    if (const cpet_config_t* cfg_pm = config_store_global()) {
+        program_store.set_ai_perm_mode(cfg_pm->ai_perm_mode);
+    }
     proactive_runtime_init(&s_proactive, now);
         proactive_runtime_set_sink(&s_proactive, proactive_sink, nullptr);
         presence_init(&s_presence, now);
@@ -6608,9 +6978,15 @@ extern "C" void cpet_app_tick(uint32_t now_ms) {
     if (usb_msc_is_active()) {
         (void)usb_msc_poll_auto_exit();
     }
-    const bool ui_busy = ui_lvgl_port_is_touch_pressed() ||
+    static uint32_t s_last_gateway_poll_ms = 0u;
+    const bool touch_pressed = ui_lvgl_port_is_touch_pressed();
+    const bool ui_busy = touch_pressed ||
                          (s_lvgl_ready && lv_anim_count_running() > 0);
-    if (!s_pico_prog_active && !ui_busy) {
+    const bool gateway_starved = !touch_pressed &&
+                                 (s_last_gateway_poll_ms == 0u ||
+                                  (uint32_t)(now_ms - s_last_gateway_poll_ms) >= 1000u);
+    if (!s_pico_prog_active && !usb_msc_is_active() && (!ui_busy || gateway_starved)) {
+        s_last_gateway_poll_ms = now_ms ? now_ms : 1u;
         cpet_gateway_poll();
     }
     if (!s_asr_capture_active) {
@@ -6866,14 +7242,17 @@ extern "C" void cpet_app_tick(uint32_t now_ms) {
     }
 
     cpet_imu_shake_tick(now_ms);
-    cpet_set_imu_fast(program_store.running());
+    cpet_set_imu_fast(program_store.running() || s_ai_imu_fast_pin);
 
     if (program_store.running()) {
+        if (const cpet_config_t* cfg_pm = config_store_global()) {
+            program_store.set_ai_perm_mode(cfg_pm->ai_perm_mode);
+        }
         static char running_id[24];
         snprintf(running_id, sizeof(running_id), "%s", program_store.running_app());
         bool still = program_store.tick(*cpet_hal());
         if (!still) {
-            cpet_set_imu_fast(false);
+            cpet_set_imu_fast(s_ai_imu_fast_pin);
             app_scheduler_stop_fg(&s_sched);
             s_ui_pages_model.fg_skill_id[0] = '\0';
             portENTER_CRITICAL(&s_stage_mux);
@@ -6965,16 +7344,17 @@ extern "C" void cpet_app_tick(uint32_t now_ms) {
         }
     }
 
-    /* 寻伴雷达：非 OFF 模式下每 2s 从 PICO 拉取一次 GNSS 快照并喂给 loc_share */
+    /* 寻伴雷达：非 OFF 模式下每 2s 从 PICO 拉取一次 GNSS 快照并喂给 loc_share（不因 !ui_busy 饿死） */
     if (loc_share_is_initialized() &&
         !s_pico_prog_active &&
         !usb_msc_is_active() &&
-        !ui_busy &&
         loc_share_get_privacy_mode() != LOC_PRIVACY_OFF &&
         (s_radar_last_gnss_ms == 0u || (now_ms - s_radar_last_gnss_ms) >= 2000u)) {
         s_radar_last_gnss_ms = now_ms ? now_ms : 1u;
         hspi_gnss_packet_t pkt = {};
         if (hspi_master_read_gnss(&pkt) == ESP_OK) {
+            loc_share_update_gnss_diag(pkt.fix, pkt.sats, pkt.nmea_lines,
+                                       pkt.gga_lines, pkt.flags, pkt.age_sec);
             const bool fix_valid = (pkt.fix > 0u) && ((pkt.flags & HSPI_GNSS_FLAG_FRESH_FIX) != 0u);
             const double lat = (double)pkt.lat_e7 / 1e7;
             const double lon = (double)pkt.lon_e7 / 1e7;

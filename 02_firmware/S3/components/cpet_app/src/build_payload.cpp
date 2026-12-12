@@ -3,6 +3,7 @@
  * @brief AI 产出物入口校验实现（纯逻辑）。
  */
 #include "build_payload.h"
+#include "utf8_safe.h"
 #include <string.h>
 #include <stdio.h>
 /* v0.9.1: for EXT_RAM_BSS_ATTR (static object -> PSRAM). Expands to nothing
@@ -173,9 +174,15 @@ static JsonObjectConst unwrap(JsonDocument& doc) {
 static void set_err(Result& r, const char* fmt, const char* a = nullptr) {
   if (a) snprintf(r.error, sizeof(r.error), fmt, a);
   else   snprintf(r.error, sizeof(r.error), "%s", fmt);
+  utf8_trim_incomplete_tail(r.error);
 }
 
 bool validate(const char* content, const char* system_type, Result& out) {
+  return validate_mode(content, system_type, 1u, out);
+}
+
+bool validate_mode(const char* content, const char* system_type,
+                   uint8_t ai_perm_mode, Result& out) {
   /* 🔴 v0.10.47：**不能写 `out = Result();`**。
    *    那会先构造一个 `Result` **临时对象**再赋值 —— 而 `Result` 现在约 8.4 KB
    *    （json 缓冲 2048→8192）⇒ 每调一次就在栈上凭空多出 8.4 KB，
@@ -234,6 +241,7 @@ bool validate(const char* content, const char* system_type, Result& out) {
       snprintf(out.error, sizeof(out.error),
                "程序太长：%lu 字节，上限 %lu（请精简，或拆成多个小程序）",
                (unsigned long)clen, (unsigned long)(sizeof(out.json) - 1));
+      utf8_trim_incomplete_tail(out.error);
     } else {
       set_err(out, "回复里找不到完整的 JSON 对象（模型可能返回了纯文本或说明）");
     }
@@ -292,6 +300,7 @@ bool validate(const char* content, const char* system_type, Result& out) {
       snprintf(out.error, sizeof(out.error),
                "载荷过大或序列化失败（%lu 字节，上限 %lu）",
                (unsigned long)n, (unsigned long)(sizeof(out.json) - 1));
+      utf8_trim_incomplete_tail(out.error);
       return false;
     }
   }
@@ -305,7 +314,7 @@ bool validate(const char* content, const char* system_type, Result& out) {
     const char* why = obj["reason"] | (const char*)nullptr;
     if (!why) why = obj["error"] | (const char*)nullptr;
     if (why && why[0]) {
-      snprintf(out.error, sizeof(out.error), "%s", why);   /* 作为"原因"向上报告 */
+      cpet_utf8_safe_copy(out.error, sizeof(out.error), why);   /* 作为"原因"向上报告 */
     }
     return true;
   }
@@ -383,6 +392,7 @@ bool validate(const char* content, const char* system_type, Result& out) {
       snprintf(out.error, sizeof(out.error),
                "JSON 不完整：内容里有 cpet-dsl 标记，但取不到完整的对象"
                "（多半是输出被截断 —— 请精简程序，或拆成多个小程序）");
+      utf8_trim_incomplete_tail(out.error);
     } else {
       set_err(out, "缺少 format:\"cpet-dsl\" 标记（收到 \"%s\"）", fmt[0] ? fmt : "(空)");
     }
@@ -401,7 +411,7 @@ bool validate(const char* content, const char* system_type, Result& out) {
   {
     static CPET_EXT_BSS SandboxVM::Program probe;
     char err[160] = {0};
-    if (!sandbox_vm.compile(out.json, strlen(out.json), probe, err, sizeof(err))) {
+    if (!sandbox_vm.compile_mode(out.json, strlen(out.json), probe, ai_perm_mode, err, sizeof(err))) {
       set_err(out, "沙盒编译器拒绝: %s", err);
       return false;
     }
@@ -470,6 +480,7 @@ void build_repair_hint(const Result& prev, char* out, size_t cap) {
            "\n(上次输出不合法：%s。请不要重复这个错误，重新输出一份**完整合法**的 JSON；"
            "只输出 JSON，不要解释文字。)",
            prev.error[0] ? prev.error : "格式不合法");
+  utf8_trim_incomplete_tail(out);
 }
 
 void append_repair_hint(const Result& prev, char* msg, size_t cap) {
@@ -480,6 +491,7 @@ void append_repair_hint(const Result& prev, char* msg, size_t cap) {
   size_t used = strlen(msg);
   if (used + 1 >= cap) return;
   snprintf(msg + used, cap - used, "%s", hint);
+  utf8_trim_incomplete_tail(msg);
 }
 
 }  /* namespace build_payload */

@@ -127,6 +127,13 @@ bool mcp_tool_check_mode(const char* tool_name,
  * @param err_cap    err_out 容量
  * @return true = 合规放行；false = 拒绝并写入明确原因
  */
+bool mcp_tool_check_dsl_json_mode(const char* json_text,
+                                  uint8_t ai_perm_mode,
+                                  const mcp_user_auth_t* auth,
+                                  uint32_t now_ms,
+                                  char* err_out,
+                                  size_t err_cap);
+
 bool mcp_tool_check_dsl_json(const char* json_text,
                              const mcp_user_auth_t* auth,
                              uint32_t now_ms,
@@ -136,6 +143,14 @@ bool mcp_tool_check_dsl_json(const char* json_text,
 /**
  * @brief 运行期 app_invoke(app, action) 与 MCP 权限表联动校验。
  */
+bool mcp_tool_check_app_invoke_mode(const char* app,
+                                    const char* action,
+                                    mcp_caller_t caller,
+                                    uint8_t ai_perm_mode,
+                                    const mcp_user_auth_t* auth,
+                                    uint32_t now_ms,
+                                    mcp_policy_verdict_t* out);
+
 bool mcp_tool_check_app_invoke(const char* app,
                                const char* action,
                                mcp_caller_t caller,

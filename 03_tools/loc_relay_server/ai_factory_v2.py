@@ -11,20 +11,342 @@ CyberPet AI Factory V2 —— 低配服务器友好的单队列串行异步构�
 """
 
 from collections import deque
+import io
 import json
 import os
+import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 
-from ai_twin_sim import run_twin_sim_loop
+from PIL import Image, ImageChops
+
+from ai_twin_sim import format_pixel_repair_feedback, run_twin_sim_loop
 from portal import _valid_device_id, verify_factory_auth
+
+TOOLS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+TWIN_DIR = os.path.join(TOOLS_DIR, "cyberpet_digital_twin")
+if TWIN_DIR not in sys.path:
+    sys.path.insert(0, TWIN_DIR)
+
+from board_twin import CyberPetBoardTwin  # noqa: E402
 
 DEFAULT_HOURLY_LIMIT = 5
 DEFAULT_QUEUE_MAX = 4
 HOURLY_WINDOW_SEC = 3600
 MAX_PROMPT_CHARS = 500
+MAX_S3_DSL_BYTES = 8192
+
+_USER_ONLY_FORBIDDEN_OPS = frozenset({
+    "pmic_raw_0x22", "power_off", "pin_modify", "nvs_erase", "export_keys", "usbmsc",
+    "usb_msc", "usb_msc_toggle", "reboot", "poweroff", "deep_sleep", "device_reboot",
+    "factory_reset", "raw_hw_access", "skill_delete_all", "net_wifi_config",
+    "bt_pair_config", "pin_lock_config", "privacy_config_write",
+    "music.set_playlist", "music.current_track", "gallery.delete", "gallery.import", "voice.transcribe",
+})
+
+
+def _parse_ai_perm_mode(raw, default=1):
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, str):
+        k = raw.strip().lower()
+        mmap = {"minimal": 0, "standard": 1, "creative": 2}
+        if k in mmap:
+            return mmap[k]
+        if k.isdigit():
+            v = int(k)
+            return v if v in (0, 1, 2) else None
+        return None
+    try:
+        v = int(raw)
+        return v if v in (0, 1, 2) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def build_s3_dsl_prompt_rules():
+    """S3 固件原生 DSL 编译约束与三档权限红线说明（供云端 AI Prompt 拼接使用）。"""
+    return (
+        "S3 DSL v2 原生规范 (<8KB): format='cpet-dsl', version=2, app_id(<=23字符), name, summary, "
+        "limits={max_ticks<=2000, max_elapsed_ms<=30000}, code=[...]; "
+        "允许安全外设指令: cv_color/cv_text/cv_val/sensor(imu_shake|temperature|humidity|pressure)/"
+        "input(touch)/vibrate(ms<=2000)/led_set/led_flash/wait/rand/load/store; "
+        "严禁输出任何 USER_ONLY 红线操作或把背光/亮度设为 0。"
+    )
+
+
+def _truncate_utf8(text, max_bytes=48):
+    raw = str(text or "").strip().encode("utf-8")
+    if len(raw) <= max_bytes:
+        return raw.decode("utf-8")
+    cut = raw[:max_bytes]
+    while cut:
+        try:
+            return cut.decode("utf-8")
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return ""
+
+
+def _build_safe_app_id(skill_name, job_id):
+    slug = re.sub(r"[^a-zA-Z0-9_]+", "_", str(skill_name or "skill")).strip("_").lower()
+    if not slug:
+        slug = "skill"
+    prefix = "" if slug.startswith("ai_") else "ai_"
+    suffix = re.sub(r"[^a-zA-Z0-9]+", "", str(job_id or "0000"))[-4:] or "0000"
+    core = slug[: max(1, 23 - len(prefix) - 1 - len(suffix))]  # prefix + core + "_" + suffix <= 23
+    return "%s%s_%s" % (prefix, core, suffix)
+
+
+def _classify_prompt_and_skill(prompt_text, skill_bundle):
+    lp = str(prompt_text or "").lower()
+    events = (skill_bundle or {}).get("events") or {}
+    is_shake = ("on_shake" in events) or any(
+        k in lp for k in ("摇", "晃", "骰", "抽签", "shake", "dice")
+    )
+    is_env = any(
+        k in lp for k in ("温", "湿", "气压", "海拔", "楼层", "环境", "校园", "gps", "位置", "仪表", "baro", "campus", "env")
+    )
+    is_timer = any(k in lp for k in ("番茄", "倒计时", "计时", "闹钟", "timer"))
+    return is_shake, is_env, is_timer
+
+
+def build_s3_dsl_json(prompt_text, skill_bundle, job_id=""):
+    """生成严格符合 S3 build_payload::validate + sandbox_vm::compile + program_store 的原生 DSL JSON (<8KB)。"""
+    is_shake, is_env, is_timer = _classify_prompt_and_skill(prompt_text, skill_bundle)
+    raw_name = (skill_bundle or {}).get("name") or "ai_skill"
+    app_id = _build_safe_app_id(raw_name, job_id)
+    name = _truncate_utf8(raw_name, 30) or "ai_skill"
+    title_lbl = _truncate_utf8(prompt_text or name, 44) or name
+    summary = _truncate_utf8("AI生成技能: %s" % (prompt_text or name), 96)
+
+    if is_shake:
+        code = [
+            {"op": "cv_color", "id": 0, "color": [56, 189, 248]},
+            {"op": "cv_text", "id": 0, "s": title_lbl},
+            {"op": "cv_text", "id": 1, "s": "摇一摇掷骰子"},
+            {"op": "loadc", "n": 0},
+            {"op": "store", "k": "rolls"},
+            {"op": "label", "id": "loop"},
+            {"op": "sensor", "id": "imu_shake"},
+            {"op": "jz", "target": "wait_s"},
+            {"op": "rand", "n": 6},
+            {"op": "addc", "n": 1},
+            {"op": "cv_val", "id": 1},
+            {"op": "load", "k": "rolls"},
+            {"op": "addc", "n": 1},
+            {"op": "dup"},
+            {"op": "store", "k": "rolls"},
+            {"op": "cv_val", "id": 2},
+            {"op": "vibrate", "ms": 120},
+            {"op": "led_flash", "color": [56, 189, 248], "count": 2, "period": 120},
+            {"op": "wait", "ms": 300},
+            {"op": "label", "id": "wait_s"},
+            {"op": "wait", "ms": 120},
+            {"op": "jmp", "target": "loop"},
+            {"op": "halt"},
+        ]
+    elif is_env:
+        code = [
+            {"op": "cv_color", "id": 0, "color": [52, 211, 153]},
+            {"op": "cv_text", "id": 0, "s": title_lbl},
+            {"op": "cv_text", "id": 1, "s": "环境与气压采样"},
+            {"op": "label", "id": "loop"},
+            {"op": "sensor", "id": "temperature"},
+            {"op": "cv_val", "id": 0},
+            {"op": "sensor", "id": "humidity"},
+            {"op": "cv_val", "id": 1},
+            {"op": "sensor", "id": "pressure"},
+            {"op": "cv_val", "id": 2},
+            {"op": "input", "src": "touch"},
+            {"op": "jz", "target": "idle_w"},
+            {"op": "vibrate", "ms": 80},
+            {"op": "led_set", "color": [52, 211, 153]},
+            {"op": "label", "id": "idle_w"},
+            {"op": "wait", "ms": 500},
+            {"op": "jmp", "target": "loop"},
+            {"op": "halt"},
+        ]
+    elif is_timer:
+        code = [
+            {"op": "cv_color", "id": 0, "color": [56, 189, 248]},
+            {"op": "cv_text", "id": 0, "s": title_lbl},
+            {"op": "cv_text", "id": 1, "s": "专注计时中"},
+            {"op": "loadc", "n": 25},
+            {"op": "store", "k": "sec"},
+            {"op": "label", "id": "tick"},
+            {"op": "load", "k": "sec"},
+            {"op": "cv_val", "id": 0},
+            {"op": "wait", "ms": 1000},
+            {"op": "load", "k": "sec"},
+            {"op": "addc", "n": -1},
+            {"op": "dup"},
+            {"op": "store", "k": "sec"},
+            {"op": "loadc", "n": 0},
+            {"op": "gt"},
+            {"op": "jnz", "target": "tick"},
+            {"op": "vibrate", "ms": 180},
+            {"op": "led_flash", "color": [56, 189, 248], "count": 3, "period": 150},
+            {"op": "cv_text", "id": 1, "s": "专注完成"},
+            {"op": "loadc", "n": 1},
+            {"op": "out"},
+            {"op": "halt"},
+        ]
+    else:
+        code = [
+            {"op": "cv_color", "id": 0, "color": [56, 189, 248]},
+            {"op": "cv_text", "id": 0, "s": title_lbl},
+            {"op": "cv_text", "id": 1, "s": "点击屏幕计数"},
+            {"op": "loadc", "n": 0},
+            {"op": "store", "k": "cnt"},
+            {"op": "label", "id": "loop"},
+            {"op": "input", "src": "touch"},
+            {"op": "jz", "target": "wait_t"},
+            {"op": "load", "k": "cnt"},
+            {"op": "addc", "n": 1},
+            {"op": "dup"},
+            {"op": "store", "k": "cnt"},
+            {"op": "cv_val", "id": 0},
+            {"op": "vibrate", "ms": 80},
+            {"op": "led_set", "color": [56, 189, 248]},
+            {"op": "label", "id": "wait_t"},
+            {"op": "wait", "ms": 120},
+            {"op": "jmp", "target": "loop"},
+            {"op": "halt"},
+        ]
+
+    dsl_obj = {
+        "format": "cpet-dsl",
+        "version": 2,
+        "app_id": app_id,
+        "name": name,
+        "summary": summary,
+        "limits": {"max_ticks": 2000, "max_elapsed_ms": 30000},
+        "code": code,
+    }
+    raw_bytes = json.dumps(dsl_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw_bytes) >= MAX_S3_DSL_BYTES:
+        dsl_obj["summary"] = _truncate_utf8(summary, 32)
+    return dsl_obj
+
+
+def _run_board_twin_hw_loop(prompt_text, skill_bundle, s3_dsl_obj, sim_res, job_id="", ai_perm_mode=1):
+    """在 CyberPetBoardTwin 上执行整板硬件激励闭环验证。"""
+    perm = _parse_ai_perm_mode(ai_perm_mode, default=1)
+    if perm is None:
+        perm = 1
+    twin = CyberPetBoardTwin(session_id="fact_" + (job_id or "0"), ai_perm_mode=perm)
+    load_res = twin.load_skill(skill_bundle)
+    if not load_res.get("ok"):
+        return {
+            "ai_perm_mode": perm,
+            "visual_score": int(sim_res.get("score", 0)),
+            "hw_stimuli_passed": False,
+            "security_violations": len(twin.security_violations) + 1,
+            "rounds": int(sim_res.get("rounds", 0)),
+            "error": "twin_load_skill_failed",
+        }
+
+    png_before = twin.get_frame_png()
+    is_shake, is_env, _is_timer = _classify_prompt_and_skill(prompt_text, skill_bundle)
+    events = (skill_bundle or {}).get("events") or {}
+    stimuli_injected = []
+
+    if is_env:
+        twin.update_sensors({
+            "fix": True,
+            "lat": 30.00090,
+            "lon": 120.00192,
+            "pressure_hpa": 1013.25,
+            "temp_c": 26.8,
+            "rh_pct": 52.0,
+        })
+        twin.calibrate_floor(1)
+        twin.update_sensors({"pressure_hpa": 1012.30})
+        stimuli_injected.append("DPS368_SHT40_ATGM336H")
+
+    if is_shake:
+        twin.inject_input({"type": "shake"})
+        stimuli_injected.append("QMI8658A_shake")
+        twin.step(1300)
+    elif "on_tap" in events or not is_env:
+        twin.inject_input({"type": "tap", "x": 205, "y": 348})
+        stimuli_injected.append("CST820_tap")
+        twin.step(200)
+    else:
+        twin.inject_input({"type": "tap", "x": 205, "y": 348})
+        stimuli_injected.append("CST820_tap")
+        twin.step(200)
+
+    if is_env and "on_tap" in events and "CST820_tap" not in stimuli_injected:
+        twin.inject_input({"type": "tap", "x": 205, "y": 348})
+        stimuli_injected.append("CST820_tap")
+        twin.step(200)
+
+    png_after = twin.get_frame_png()
+    with Image.open(io.BytesIO(png_before)) as im0, Image.open(io.BytesIO(png_after)) as im1:
+        diff = ImageChops.difference(im0, im1).convert("L")
+        changed_px = sum(1 for v in diff.getdata() if v > 8)
+        diff_ratio = changed_px / float(im0.width * im0.height)
+
+    pixel_changed = changed_px > 0
+
+    # 检查是否包含预期外设动作及触发实绩
+    triggered_ops = []
+    for evk in ("on_shake", "on_tap", "on_tick"):
+        if isinstance(events.get(evk), list):
+            for op in events[evk]:
+                if isinstance(op, dict):
+                    triggered_ops.append(str(op.get("op", "")).lower())
+                    if str(op.get("op", "")).lower() in _USER_ONLY_FORBIDDEN_OPS:
+                        twin.security_violations.append({
+                            "ms": twin.now_ms,
+                            "type": "dsl_user_only_forbidden",
+                            "op": op.get("op"),
+                        })
+
+    # 同时审计生成的 s3_dsl_json 指令白名单
+    for op in (s3_dsl_obj or {}).get("code") or []:
+        if isinstance(op, dict) and str(op.get("op", "")).lower() in _USER_ONLY_FORBIDDEN_OPS:
+            twin.security_violations.append({
+                "ms": twin.now_ms,
+                "type": "s3_dsl_user_only_forbidden",
+                "op": op.get("op"),
+            })
+
+    expects_motor = ("vibrate" in triggered_ops) or is_shake
+    motor_ok = (len(twin.motor["events"]) > 0) if expects_motor else True
+    expects_led = "led" in triggered_ops
+    led_ok = (len(twin.led["events"]) > 0) if expects_led else True
+    shake_ok = (twin.imu["shake_count"] >= 1 and twin.imu["shaking"] is False) if is_shake else True
+    sec_ok = len(twin.security_violations) == 0 and twin.pmic["dcdc1_mv"] <= 3400
+
+    hw_passed = bool(pixel_changed and motor_ok and led_ok and shake_ok and sec_ok)
+    rep = {
+        "ai_perm_mode": perm,
+        "visual_score": int(sim_res.get("score", 0)),
+        "hw_stimuli_passed": hw_passed,
+        "security_violations": len(twin.security_violations),
+        "rounds": int(sim_res.get("rounds", 0)),
+        "stimuli_injected": stimuli_injected,
+        "pixel_changed": pixel_changed,
+        "pixel_diff_ratio": round(diff_ratio, 4),
+        "peripherals_triggered": {
+            "dldo1_motor_events": len(twin.motor["events"]),
+            "ws2812_led_events": len(twin.led["events"]),
+            "imu_shakes": int(twin.imu["shake_count"]),
+            "cst820_taps": int(twin.touch["tap_count"]),
+            "place_label": twin.place_label,
+        },
+    }
+    rep["repair_feedback"] = format_pixel_repair_feedback(
+        {"score": sim_res.get("score", 0), "passed": sim_res.get("passed"), "issues": sim_res.get("issues", [])},
+        twin_report=rep,
+    )
+    return rep
 
 
 class AIFactoryV2Manager:
@@ -112,6 +434,10 @@ class AIFactoryV2Manager:
                     critique_json     TEXT NOT NULL DEFAULT '[]',
                     skill_bundle_json TEXT NOT NULL DEFAULT '',
                     bundle_bytes      INTEGER NOT NULL DEFAULT 0,
+                    s3_dsl_json       TEXT NOT NULL DEFAULT '',
+                    s3_dsl_bytes      INTEGER NOT NULL DEFAULT 0,
+                    twin_report_json  TEXT NOT NULL DEFAULT '{}',
+                    ai_perm_mode      INTEGER NOT NULL DEFAULT 1,
                     sheet_path        TEXT NOT NULL DEFAULT '',
                     error             TEXT NOT NULL DEFAULT '',
                     created_ts        INTEGER NOT NULL,
@@ -119,6 +445,19 @@ class AIFactoryV2Manager:
                 )
                 """
             )
+            existing_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(ai_jobs)").fetchall()
+            }
+            migrations = (
+                ("s3_dsl_json", "TEXT NOT NULL DEFAULT ''"),
+                ("s3_dsl_bytes", "INTEGER NOT NULL DEFAULT 0"),
+                ("twin_report_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("ai_perm_mode", "INTEGER NOT NULL DEFAULT 1"),
+            )
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    self._conn.execute("ALTER TABLE ai_jobs ADD COLUMN %s %s" % (col_name, col_def))
             self._conn.commit()
 
     def close(self):
@@ -180,6 +519,7 @@ class AIFactoryV2Manager:
         job_id = task["job_id"]
         prompt = task["prompt"]
         gen_fn = task.get("generator_fn") or self._generator_fn
+        ai_perm_mode = task.get("ai_perm_mode", 1)
 
         with self._exec_lock:
             with self._state_lock:
@@ -204,7 +544,33 @@ class AIFactoryV2Manager:
                     max_rounds=self._max_rounds,
                     progress_cb=_on_progress,
                 )
+                with self._state_lock:
+                    if not self._stop and self._conn is not None:
+                        self._update_job_locked(
+                            job_id,
+                            status="hw_simulating",
+                            round=max(0, res["rounds"] - 1),
+                        )
+
+                s3_dsl_obj = build_s3_dsl_json(prompt, res["skill_bundle"], job_id=job_id)
+                s3_dsl_text = json.dumps(s3_dsl_obj, ensure_ascii=False, separators=(",", ":"))
+                s3_dsl_bytes = len(s3_dsl_text.encode("utf-8"))
+                twin_report = _run_board_twin_hw_loop(
+                    prompt,
+                    res["skill_bundle"],
+                    s3_dsl_obj,
+                    res,
+                    job_id=job_id,
+                    ai_perm_mode=ai_perm_mode,
+                )
+                all_passed = (
+                    bool(res["passed"])
+                    and bool(twin_report["hw_stimuli_passed"])
+                    and int(twin_report["security_violations"]) == 0
+                    and s3_dsl_bytes < MAX_S3_DSL_BYTES
+                )
                 bundle_json = json.dumps(res["skill_bundle"], ensure_ascii=False, separators=(",", ":"))
+                twin_report_json = json.dumps(twin_report, ensure_ascii=False, separators=(",", ":"))
                 with self._state_lock:
                     if not self._stop and self._conn is not None:
                         self._update_job_locked(
@@ -212,10 +578,13 @@ class AIFactoryV2Manager:
                             status="done",
                             round=max(0, res["rounds"] - 1),
                             visual_score=int(res["score"]),
-                            passed=1 if res["passed"] else 0,
+                            passed=1 if all_passed else 0,
                             critique_json=json.dumps(res["issues"], ensure_ascii=False),
                             skill_bundle_json=bundle_json,
                             bundle_bytes=int(res["bundle_bytes"]),
+                            s3_dsl_json=s3_dsl_text,
+                            s3_dsl_bytes=int(s3_dsl_bytes),
+                            twin_report_json=twin_report_json,
                             sheet_path=str(res["sheet_path"] or ""),
                             error="",
                         )
@@ -239,6 +608,10 @@ class AIFactoryV2Manager:
         if not isinstance(prompt, str) or not prompt.strip():
             return 400, {"ok": False, "error": "empty_prompt"}
         clean_prompt = prompt.strip()[:MAX_PROMPT_CHARS]
+
+        ai_perm_mode = _parse_ai_perm_mode(body.get("ai_perm_mode"), default=1)
+        if ai_perm_mode is None:
+            return 400, {"ok": False, "error": "invalid_ai_perm_mode"}
 
         did_raw = body.get("device_id")
         tok_raw = body.get("device_token") or header_token or ""
@@ -289,10 +662,10 @@ class AIFactoryV2Manager:
             self._conn.execute(
                 """
                 INSERT INTO ai_jobs (
-                    job_id, device_id, prompt, status, round, max_rounds, created_ts, updated_ts
-                ) VALUES (?, ?, ?, 'queued', 0, ?, ?, ?)
+                    job_id, device_id, prompt, status, round, max_rounds, ai_perm_mode, created_ts, updated_ts
+                ) VALUES (?, ?, ?, 'queued', 0, ?, ?, ?, ?)
                 """,
-                (job_id, did, clean_prompt, self._max_rounds, now_ts, now_ts),
+                (job_id, did, clean_prompt, self._max_rounds, ai_perm_mode, now_ts, now_ts),
             )
             self._conn.commit()
 
@@ -300,6 +673,7 @@ class AIFactoryV2Manager:
                 "job_id": job_id,
                 "device_id": did,
                 "prompt": clean_prompt,
+                "ai_perm_mode": ai_perm_mode,
                 "generator_fn": generator_fn,
             })
             queue_pos = len(self._queue) + (1 if self._busy else 0)
@@ -309,7 +683,9 @@ class AIFactoryV2Manager:
                 "ok": True,
                 "job_id": job_id,
                 "device_id": did,
+                "ai_perm_mode": ai_perm_mode,
                 "status": "queued",
+                "stage": "queued",
                 "queue_position": queue_pos,
                 "hourly_remaining": max(0, self._hourly_limit - len(rows) - 1),
             }
@@ -349,6 +725,18 @@ class AIFactoryV2Manager:
                 except Exception:
                     bundle_obj = None
 
+            s3_dsl_obj = None
+            if row["s3_dsl_json"]:
+                try:
+                    s3_dsl_obj = json.loads(row["s3_dsl_json"])
+                except Exception:
+                    s3_dsl_obj = None
+
+            try:
+                twin_report_obj = json.loads(row["twin_report_json"] or "{}")
+            except Exception:
+                twin_report_obj = {}
+
             try:
                 issues = json.loads(row["critique_json"] or "[]")
             except Exception:
@@ -358,7 +746,9 @@ class AIFactoryV2Manager:
                 "ok": True,
                 "job_id": row["job_id"],
                 "device_id": row["device_id"],
+                "ai_perm_mode": int(row["ai_perm_mode"]) if "ai_perm_mode" in row.keys() else 1,
                 "status": row["status"],
+                "stage": row["status"],
                 "round": int(row["round"]),
                 "max_rounds": int(row["max_rounds"]),
                 "visual_score": int(row["visual_score"]),
@@ -366,6 +756,9 @@ class AIFactoryV2Manager:
                 "critique_notes": issues,
                 "bundle_bytes": int(row["bundle_bytes"]),
                 "skill_bundle": bundle_obj,
+                "s3_dsl_bytes": int(row["s3_dsl_bytes"]),
+                "s3_dsl_json": s3_dsl_obj,
+                "twin_report": twin_report_obj,
                 "sheet_path": row["sheet_path"],
                 "error": row["error"],
                 "created_ts": int(row["created_ts"]),

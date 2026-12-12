@@ -4,9 +4,10 @@ CyberPet 数字孪生轻量 HTTP REST API（零外部依赖，Python 标准库 h
 
 路由清单：
   - POST /v1/twin/session          创建新数字孪生会话 (返回 session_id)
-  - POST /v1/twin/{id}/sensors     注入传感器 / PMIC / GPS / Wi-Fi / A2DP 状态
+  - POST /v1/twin/{id}/sensors     注入传感器 / PMIC / GPS / Wi-Fi / A2DP / ai_perm_mode 状态
   - POST /v1/twin/{id}/input       注入交互事件 (tap / swipe / shake / key1 / power_on)
   - POST /v1/twin/{id}/load_skill  加载 DSL 2.0 微技能 JSON
+  - POST /v1/twin/{id}/tool        以 AI/USER_LOCAL 身份调用板子控制工具并返回 allowed / denied_reason / hardware_state_delta
   - POST /v1/twin/{id}/step        推进时钟 dt_ms
   - GET  /v1/twin/{id}/frame.png   导出 410x502 R=112 真机等效 PNG 画面
   - GET  /v1/twin/{id}/inspect     获取完整硬件态、安全违例与视觉自检 JSON
@@ -36,13 +37,17 @@ class TwinSessionStore:
         self._sessions = {}
         self._max_sessions = int(max_sessions)
 
-    def create(self, seed=None):
+    def create(self, seed=None, ai_perm_mode=1):
         with self._lock:
             if len(self._sessions) >= self._max_sessions:
                 oldest_id = next(iter(self._sessions))
                 del self._sessions[oldest_id]
             sid = "twin_" + secrets.token_hex(6)
-            twin = CyberPetBoardTwin(session_id=sid, seed=seed if seed is not None else 20261212)
+            twin = CyberPetBoardTwin(
+                session_id=sid,
+                seed=seed if seed is not None else 20261212,
+                ai_perm_mode=1 if ai_perm_mode is None else ai_perm_mode,
+            )
             self._sessions[sid] = twin
             return twin
 
@@ -126,7 +131,7 @@ def _make_handler(store):
                 return
 
             if kind == "session":
-                twin = store.create(seed=body.get("seed"))
+                twin = store.create(seed=body.get("seed"), ai_perm_mode=body.get("ai_perm_mode", 1))
                 _send_json(self, 201, {"ok": True, "session_id": twin.session_id, "state": twin.inspect()})
                 return
 
@@ -151,6 +156,25 @@ def _make_handler(store):
                 skill_obj = body.get("skill") if "skill" in body else body
                 res = twin.load_skill(skill_obj)
                 _send_json(self, 200 if res.get("ok") else 400, res)
+                return
+            if action == "tool":
+                tool_name = body.get("tool") or body.get("name") or ""
+                if not isinstance(tool_name, str) or not tool_name.strip():
+                    _send_json(self, 400, {"ok": False, "error": "missing_tool_name"})
+                    return
+                args = body.get("args") or body.get("arguments") or body.get("params")
+                if args is None:
+                    args = {
+                        k: v for k, v in body.items()
+                        if k not in ("tool", "name", "caller", "auth")
+                    }
+                res = twin.call_tool(
+                    tool_name.strip(),
+                    args=args,
+                    caller=body.get("caller", "AI"),
+                    auth=body.get("auth"),
+                )
+                _send_json(self, 200, res)
                 return
             if action == "step":
                 dt_ms = int(body.get("dt_ms", 100))

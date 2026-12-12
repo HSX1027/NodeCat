@@ -298,6 +298,7 @@ def run_tests():
                 time.sleep(0.05)
 
             check(job_res is not None and job_res.get("status") == "done"
+                  and job_res.get("stage") == "done"
                   and job_res.get("passed") is True
                   and job_res.get("visual_score", 0) >= 85
                   and job_res.get("round", 0) >= 1
@@ -307,6 +308,25 @@ def run_tests():
                       job_res and job_res.get("round"),
                       job_res and job_res.get("bundle_bytes"),
                   ))
+
+            s3_dsl = (job_res or {}).get("s3_dsl_json") or {}
+            twin_rep = (job_res or {}).get("twin_report") or {}
+            check(
+                s3_dsl.get("format") == "cpet-dsl"
+                and s3_dsl.get("version") == 2
+                and bool(s3_dsl.get("app_id")) and len(s3_dsl.get("app_id", "")) < 24
+                and bool(s3_dsl.get("name"))
+                and bool(s3_dsl.get("summary"))
+                and isinstance(s3_dsl.get("code"), list) and len(s3_dsl.get("code")) > 0
+                and 50 < job_res.get("s3_dsl_bytes", 0) < 8192
+                and twin_rep.get("hw_stimuli_passed") is True
+                and twin_rep.get("security_violations") == 0
+                and twin_rep.get("pixel_changed") is True,
+                "输出 S3 原生 s3_dsl_json (<8KB: %s B) 与 BoardTwin twin_report (hw_pass=%s)" % (
+                    job_res and job_res.get("s3_dsl_bytes"),
+                    twin_rep.get("hw_stimuli_passed"),
+                ),
+            )
 
             # 校验磁盘上真实生成的 3 帧 410x502 PNG + R=112 黑角遮罩 + contact_sheet
             r0_f0 = os.path.join(sim_out, job1, "round_0", "frame_0.png")
@@ -392,6 +412,79 @@ def run_tests():
         finally:
             httpd2.shutdown()
             httpd2.server_close()
+
+    # ── Part 3: 默认生成器 + BoardTwin 分类激励闭环 (摇晃 / 环境校园 / 点击) ──
+    with tempfile.TemporaryDirectory() as tmp3:
+        clock3 = FakeClock()
+        httpd3, _ = create_server(
+            host="127.0.0.1",
+            port=0,
+            friends_path=os.path.join(tmp3, "friends.json"),
+            clock_fn=clock3,
+            portal_db_path=os.path.join(tmp3, "portal.db"),
+            ai_hourly_limit=5,
+            ai_max_queue=4,
+            ai_sim_out_root=os.path.join(tmp3, "sim3"),
+            ai_generator_fn=None,
+            ai_max_rounds=2,
+        )
+        url3 = "http://127.0.0.1:%d" % httpd3.server_address[1]
+        threading.Thread(target=httpd3.serve_forever, daemon=True).start()
+        try:
+            d3, tok3 = "CP-TWINHW3", "tok_twinhw3_123456"
+            http_json(url3, "POST", "/v1/portal/board/sync", {
+                "device_id": d3, "device_token": tok3, "presence": "IDLE",
+            })
+
+            cases = [
+                ("摇一摇幸运骰子", "QMI8658A_shake", True),
+                ("校园温湿度气压楼层仪表", "DPS368_SHT40_ATGM336H", False),
+                ("点击计数小助手", "CST820_tap", False),
+            ]
+            for prompt_txt, expected_stim, expect_shake in cases:
+                st_p, r_p = http_json(url3, "POST", "/v1/ai/build_job", {
+                    "device_id": d3, "device_token": tok3, "prompt": prompt_txt,
+                })
+                jid = r_p.get("job_id", "")
+                res_j = None
+                for _ in range(80):
+                    stg, rg = http_json(
+                        url3, "GET", "/v1/ai/build_job/%s?device_id=%s" % (jid, d3),
+                        headers={"X-Device-Token": tok3},
+                    )
+                    if stg == 200 and rg.get("stage") in ("done", "failed"):
+                        res_j = rg
+                        break
+                    time.sleep(0.05)
+
+                tr = (res_j or {}).get("twin_report") or {}
+                dsl = (res_j or {}).get("s3_dsl_json") or {}
+                periph = tr.get("peripherals_triggered") or {}
+                cond = (
+                    st_p == 202
+                    and res_j is not None
+                    and res_j.get("status") == "done"
+                    and res_j.get("passed") is True
+                    and tr.get("hw_stimuli_passed") is True
+                    and tr.get("security_violations") == 0
+                    and tr.get("pixel_changed") is True
+                    and expected_stim in (tr.get("stimuli_injected") or [])
+                    and periph.get("dldo1_motor_events", 0) >= 1
+                    and (not expect_shake or periph.get("imu_shakes", 0) >= 1)
+                    and dsl.get("format") == "cpet-dsl"
+                    and isinstance(dsl.get("code"), list) and len(dsl.get("code")) > 0
+                    and 50 < res_j.get("s3_dsl_bytes", 0) < 8192
+                )
+                check(
+                    cond,
+                    "BoardTwin 整板闭环[%s]: stim=%s, motor=%s, s3_dsl=%s B, score=%s" % (
+                        prompt_txt, expected_stim, periph.get("dldo1_motor_events"),
+                        res_j and res_j.get("s3_dsl_bytes"), tr.get("visual_score"),
+                    ),
+                )
+        finally:
+            httpd3.shutdown()
+            httpd3.server_close()
 
     print("========================================")
     print("  结果: %d 通过 / %d 失败" % (passed, failed))

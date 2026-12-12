@@ -6,6 +6,9 @@
 #include <stdio.h>
 #include <string.h>
 #include "build_pipeline.h"
+#include "hw_self_awareness.h"
+#include "sandbox_vm.h"
+#include "utf8_safe.h"
 
 static int s_pass = 0, s_fail = 0;
 #define CHECK(cond, msg) do { \
@@ -116,6 +119,78 @@ int main(void) {
           strlen(long_pipe.verified_json) > 2200 &&
           strstr(long_pipe.verified_json, "\"out\"") != NULL,
           "长 DSL (>2048B) 完整保留于 verified_json[8192] 且无截断");
+
+    /* 9. build_pipeline_ctx_t::ai_perm_mode 三档模式透传至 hw_linter 与编译期 app_invoke */
+    build_pipeline_ctx_t perm_pipe;
+    build_pipeline_start(&perm_pipe, &kb, "亮起绿灯", init_prompt, sizeof(init_prompt));
+    perm_pipe.ai_perm_mode = 0; /* MINIMAL */
+    const char* led_dsl = "{\"format\":\"cpet-dsl\",\"version\":2,\"name\":\"led_app\",\"code\":[{\"op\":\"led_set\",\"color\":[0,255,0]},{\"op\":\"loadc\",\"n\":1},{\"op\":\"out\"}]}";
+    CHECK(build_pipeline_on_reply(&perm_pipe, &kb, led_dsl) == BPIPE_STATE_REPAIRING &&
+          strstr(perm_pipe.last_error, "MINIMAL") != NULL,
+          "MINIMAL(0) 透传至 build_pipeline_on_reply 拦截硬件控制");
+
+    /* 9b. Note 1: 编译期 SandboxVM::compile_mode 透传 ai_perm_mode 拦截 MINIMAL 下 app_invoke(music.play) */
+    {
+        const char* music_dsl = "{\"format\":\"cpet-dsl\",\"version\":2,\"name\":\"m_app\",\"code\":[{\"op\":\"app_invoke\",\"app\":\"music\",\"action\":\"play\"},{\"op\":\"out\"}]}";
+        SandboxVM::Program p_min, p_std;
+        char c_err[160] = {0};
+        CHECK(!sandbox_vm.compile_mode(music_dsl, strlen(music_dsl), p_min, 0u, c_err, sizeof(c_err)) &&
+              strstr(c_err, "MINIMAL") != NULL && cpet_utf8_is_valid(c_err),
+              "compile_mode MINIMAL(0) 编译期拦截 music.play（与运行期一致）且报错合法 UTF-8");
+        CHECK(sandbox_vm.compile_mode(music_dsl, strlen(music_dsl), p_std, 1u, c_err, sizeof(c_err)),
+              "compile_mode STANDARD(1) 编译期放行 music.play");
+        build_pipeline_ctx_t min_app_pipe;
+        build_pipeline_start(&min_app_pipe, &kb, "播放音乐", init_prompt, sizeof(init_prompt));
+        min_app_pipe.ai_perm_mode = 0;
+        CHECK(build_pipeline_on_reply(&min_app_pipe, &kb, music_dsl) == BPIPE_STATE_REPAIRING &&
+              strstr(min_app_pipe.last_error, "MINIMAL") != NULL &&
+              cpet_utf8_is_valid(min_app_pipe.last_error),
+              "build_pipeline_on_reply MINIMAL(0) 编译期拦截 app_invoke(music.play)");
+    }
+
+    /* 10. UTF-8 安全边界截断专测：超长中文报错 (如 beep 幻觉拒绝原因) 截断后绝无 0xe7 0x94 等残缺尾字节 */
+    {
+        char cut3[16];
+        snprintf(cut3, sizeof(cut3), "硬件拒绝\xe7\x94");
+        utf8_trim_incomplete_tail(cut3);
+        CHECK(strcmp(cut3, "硬件拒绝") == 0 && cpet_utf8_is_valid(cut3),
+              "utf8_trim_incomplete_tail 正确清除末尾残缺 0xe7 0x94 两字节");
+
+        char cut4[16];
+        snprintf(cut4, sizeof(cut4), "测试\xf0\x9f\x98");
+        utf8_trim_incomplete_tail(cut4);
+        CHECK(strcmp(cut4, "测试") == 0 && cpet_utf8_is_valid(cut4),
+              "utf8_trim_incomplete_tail 正确清除未闭合 4 字节序列");
+
+        char dangle[16];
+        snprintf(dangle, sizeof(dangle), "abc\x94");
+        utf8_trim_incomplete_tail(dangle);
+        CHECK(strcmp(dangle, "abc") == 0 && cpet_utf8_is_valid(dangle),
+              "utf8_trim_incomplete_tail 正确清除 ASCII 后的悬空续字节");
+
+        char tiny_buf[14];
+        cpet_utf8_safe_copy(tiny_buf, sizeof(tiny_buf), "硬件真实性拒绝");
+        CHECK(cpet_utf8_is_valid(tiny_buf) && strlen(tiny_buf) == 12,
+              "cpet_utf8_safe_copy 在多字节边界前安全截断（14B 容 4 汉字=12B）");
+
+        const char* beep_melody_dsl =
+            "{\"format\":\"cpet-dsl\",\"version\":2,\"name\":\"melody_bad\","
+            "\"code\":[{\"op\":\"beep\",\"freq\":440,\"dur\":150},"
+            "{\"op\":\"beep\",\"freq\":523,\"dur\":150},{\"op\":\"out\"}]}";
+        char l_err[160] = {0};
+        CHECK(!hw_linter_check_dsl(beep_melody_dsl, l_err, sizeof(l_err)) &&
+              cpet_utf8_is_valid(l_err),
+              "hw_linter 160B beep 幻觉拒绝原因截断后 100% 合法 UTF-8");
+
+        build_pipeline_ctx_t utf8_pipe;
+        build_pipeline_start(&utf8_pipe, &kb, "用蜂鸣器弹奏小星星旋律", init_prompt, sizeof(init_prompt));
+        CHECK(build_pipeline_on_reply(&utf8_pipe, &kb, beep_melody_dsl) == BPIPE_STATE_REPAIRING &&
+              strlen(utf8_pipe.last_error) < 160 &&
+              cpet_utf8_is_valid(utf8_pipe.last_error) &&
+              cpet_utf8_is_valid(utf8_pipe.first_error) &&
+              cpet_utf8_is_valid(utf8_pipe.repair_prompt),
+              "build_pipeline 160B last_error/first_error/repair_prompt 截断后 100% 合法 UTF-8");
+    }
 
     printf("    PASS **AI 自编程 2.0 闭环（BM25 + 静态/干跑双重自检 + 3 轮自愈 + .cpskill 签名包）全部通过**\n");
     printf("  ========================================\n");

@@ -120,6 +120,91 @@ static inline size_t cpet_utf8_sanitize_inplace(char* buf, bool allow_ctrl_ws) {
     return w;
 }
 
+/**
+ * @brief 在 snprintf / strncpy 截断后，检查字符串末尾是否落在未闭合的多字节 UTF-8 序列中
+ *        （2/3/4 字节起头字节 0xC0..0xF7 后续字节不足，或悬空续字节 0x80..0xBF），
+ *        安全回退到上一个完整字符边界补 '\\0'。
+ * @return 裁剪后的字符串字节长度。
+ */
+static inline size_t utf8_trim_incomplete_tail(char* buf) {
+    if (!buf) return 0u;
+    size_t len = 0u;
+    while (buf[len] != '\0') ++len;
+    while (len > 0u) {
+        const unsigned char last = (unsigned char)buf[len - 1u];
+        if (last < 0x80u) {
+            break; /* ASCII 字节结尾，完整 */
+        }
+        /* 回退尾部所有 UTF-8 续字节 (0x80..0xBF) */
+        size_t i = len;
+        while (i > 0u && (((unsigned char)buf[i - 1u] & 0xC0u) == 0x80u)) {
+            --i;
+        }
+        if (i == 0u) {
+            len = 0u;
+            buf[0] = '\0';
+            break;
+        }
+        const unsigned char lead = (unsigned char)buf[i - 1u];
+        const size_t have = len - (i - 1u);
+        if (lead < 0x80u) {
+            /* ASCII 后紧跟悬空续字节 */
+            len = i;
+            buf[len] = '\0';
+            break;
+        }
+        size_t need = 0u;
+        if (lead >= 0xC2u && lead <= 0xDFu)      need = 2u;
+        else if (lead >= 0xE0u && lead <= 0xEFu) need = 3u;
+        else if (lead >= 0xF0u && lead <= 0xF4u) need = 4u;
+        else {
+            /* 非法起头字节 (0xC0..0xC1, 0xF5..0xFF)：直接回退 */
+            len = i - 1u;
+            buf[len] = '\0';
+            continue;
+        }
+        if (have < need) {
+            /* 多字节序列未闭合：回退到起头字节前补 '\0' */
+            len = i - 1u;
+            buf[len] = '\0';
+            continue;
+        }
+        if (have > need) {
+            /* 完整序列后多余的悬空续字节 */
+            len = (i - 1u) + need;
+            buf[len] = '\0';
+            continue;
+        }
+        if (cpet_utf8_seq_len((const unsigned char*)(buf + (i - 1u))) == need) {
+            break;
+        }
+        len = i - 1u;
+        buf[len] = '\0';
+    }
+    return len;
+}
+
+/**
+ * @brief UTF-8 边界安全截断拷贝（绝不在多字节字符中间切断，且过滤孤立残缺字节）。
+ */
+static inline size_t cpet_utf8_safe_copy(char* dst, size_t cap, const char* src) {
+    return cpet_utf8_sanitize_copy(dst, cap, src, true);
+}
+
+/**
+ * @brief 检查整串是否 100% 为合法闭合 UTF-8（无未闭合起头字节/悬空续字节/非法编码）。
+ */
+static inline bool cpet_utf8_is_valid(const char* s) {
+    if (!s) return true;
+    const unsigned char* p = (const unsigned char*)s;
+    while (*p != '\0') {
+        const size_t clen = cpet_utf8_seq_len(p);
+        if (clen == 0u) return false;
+        p += clen;
+    }
+    return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

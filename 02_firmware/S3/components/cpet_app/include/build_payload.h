@@ -132,6 +132,8 @@ bool extract_json_object(const char* text, char* out, size_t cap);
  * @return out.ok
  */
 bool validate(const char* content, const char* system_type, Result& out);
+bool validate_mode(const char* content, const char* system_type,
+                   uint8_t ai_perm_mode, Result& out);
 
 /**
  * 生成"上次输出不合法"的纠偏提示，追加到 user 消息后重发。

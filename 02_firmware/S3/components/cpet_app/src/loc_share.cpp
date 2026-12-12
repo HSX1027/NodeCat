@@ -226,6 +226,7 @@ struct LocShareState {
     loc_fix_t last_known_fix = {};
     loc_fix_t sim_fix = {};
     bool      sim_fix_active = false;
+    loc_gnss_diag_t gnss_diag = {};
     int8_t    self_floor = 0;
     uint32_t  last_nvs_fix_save_sec = 0;
     double    last_nvs_fix_lat = 0.0;
@@ -1481,6 +1482,29 @@ extern "C" loc_status_t loc_share_update_gnss_fix(bool fix_valid, double lat, do
     }
     unlock_state();
     return LOC_OK;
+}
+
+extern "C" void loc_share_update_gnss_diag(uint8_t fix, uint8_t sats, uint16_t nmea_lines,
+                                           uint8_t gga_lines, uint8_t flags, uint16_t age_sec) {
+    lock_state();
+    g_loc.gnss_diag.poll_ok_cnt++;
+    g_loc.gnss_diag.fix        = fix;
+    g_loc.gnss_diag.sats       = sats;
+    g_loc.gnss_diag.nmea_lines = nmea_lines;
+    g_loc.gnss_diag.gga_lines  = gga_lines;
+    g_loc.gnss_diag.flags      = flags;
+    g_loc.gnss_diag.age_sec    = age_sec;
+    unlock_state();
+}
+
+extern "C" bool loc_share_get_gnss_diag(loc_gnss_diag_t* out_diag) {
+    lock_state();
+    const loc_gnss_diag_t snap = g_loc.gnss_diag;
+    unlock_state();
+    if (out_diag) {
+        *out_diag = snap;
+    }
+    return snap.poll_ok_cnt > 0u;
 }
 
 extern "C" bool loc_share_feed_nmea(const char* nmea_text, size_t len) {

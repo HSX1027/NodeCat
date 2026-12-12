@@ -45,6 +45,11 @@ static bool g_gnss_valid_ever = false;
 static portMUX_TYPE g_gnss_mux = portMUX_INITIALIZER_UNLOCKED;
 static char g_nmea[128];
 static int g_nmea_len = 0;
+static uint32_t g_gnss_uart_bytes = 0;
+static bool     g_gnss_raw_nz     = false;
+static uint16_t g_gnss_nmea_lines = 0;
+static uint8_t  g_gnss_gga_lines  = 0;
+static char     g_gnss_sample[73] = {0};
 
 /* ---------------- 共享状态 (mutex 保护跨核) ---------------- */
 static SemaphoreHandle_t g_mux = nullptr;
@@ -185,6 +190,8 @@ static bool i2c_probe(uint8_t addr) {
   return Wire.endTransmission() == 0;
 }
 
+static volatile bool g_dps_wake_sync = false;
+
 static void sensors_poll() {
   /* 🔴 v29：待机时直接跳过 —— 器件已在 suspend，读回的是脏数据；
    *    且跳过可避免 I²C 事务唤醒传感器（省电关键）。
@@ -199,8 +206,12 @@ static void sensors_poll() {
     g_telemetry.humidity = rh;
     g_sensor_ok |= 1;
   }
-  /* DPS310 气压 (系数补偿 -> hPa) */
+  /* DPS310 气压 (系数补偿 -> hPa)；standby->active 唤醒后在主循环再显式同步一次连续模式 */
   if (g_dps_ok) {
+    if (g_dps_wake_sync) {
+      g_dps_wake_sync = false;
+      g_dps.wake();
+    }
     float p = g_dps.read_pressure_hpa();
     if (p > 300.0f && p < 1200.0f) {
       g_telemetry.pressure_hPa = p;
@@ -1285,19 +1296,29 @@ static void hk_read_gnss(hspi_gnss_packet_t* out) {
   gnss_fix_t last_valid;
   int64_t last_us;
   bool valid_ever;
+  uint16_t nmea_lines;
+  uint8_t gga_lines;
+  bool raw_nz;
 
   portENTER_CRITICAL(&g_gnss_mux);
   cur = g_fix;
   last_valid = g_gnss_last_valid;
   last_us = g_gnss_last_valid_us;
   valid_ever = g_gnss_valid_ever;
+  nmea_lines = g_gnss_nmea_lines;
+  gga_lines = g_gnss_gga_lines;
+  raw_nz = g_gnss_raw_nz;
   portEXIT_CRITICAL(&g_gnss_mux);
 
   out->fix = cur.fix;
   out->sats = cur.sats;
+  out->nmea_lines = nmea_lines;
+  out->gga_lines = gga_lines;
+  uint8_t base_flags = raw_nz ? HSPI_GNSS_FLAG_RAW_UART_RX : 0u;
 
   if (!valid_ever) {
     out->age_sec = 0xFFFFu;
+    out->flags = base_flags;
     return;
   }
 
@@ -1310,7 +1331,7 @@ static void hk_read_gnss(hspi_gnss_packet_t* out) {
   uint64_t age = (uint64_t)diff_us / 1000000ULL;
   out->age_sec = (age > 0xFFFFu) ? 0xFFFFu : (uint16_t)age;
 
-  uint8_t flags = HSPI_GNSS_FLAG_VALID_EVER;
+  uint8_t flags = base_flags | HSPI_GNSS_FLAG_VALID_EVER;
   if (cur.fix > 0 && out->age_sec <= 5) {
     flags |= HSPI_GNSS_FLAG_FRESH_FIX;
   }
@@ -1580,29 +1601,78 @@ void gateway_setup() {
   }
 }
 
+static void gnss_save_sample_locked(const char* line, int len) {
+  int n = (len > 72) ? 72 : len;
+  for (int i = 0; i < n; i++) {
+    unsigned char uc = (unsigned char)line[i];
+    g_gnss_sample[i] = (uc >= 0x20 && uc <= 0x7E && uc != '"') ? (char)uc : '.';
+  }
+  g_gnss_sample[n] = '\0';
+}
+
 static void gnss_poll() {
   while (GnssSerial.available()) {
-    char c = (char)GnssSerial.read();
+    int r = GnssSerial.read();
+    if (r < 0) break;
+    uint8_t ub = (uint8_t)r;
+    char c = (char)ub;
+    portENTER_CRITICAL(&g_gnss_mux);
+    g_gnss_uart_bytes++;
+    if (ub != 0) g_gnss_raw_nz = true;
+    portEXIT_CRITICAL(&g_gnss_mux);
+
     if (c == '\n' || c == '\r') {
       if (g_nmea_len > 0) {
         g_nmea[g_nmea_len] = 0;
+        bool is_nmea = (g_nmea[0] == '$');
         gnss_fix_t f;
-        if (gnss_parse_gga(g_nmea, &f)) {
-          int64_t now_us = (f.fix > 0) ? esp_timer_get_time() : 0;
-          portENTER_CRITICAL(&g_gnss_mux);
+        bool is_gga = gnss_parse_gga(g_nmea, &f);
+        int64_t now_us = (is_gga && f.fix > 0) ? esp_timer_get_time() : 0;
+        portENTER_CRITICAL(&g_gnss_mux);
+        gnss_save_sample_locked(g_nmea, g_nmea_len);
+        if (is_nmea && g_gnss_nmea_lines < 65535u) g_gnss_nmea_lines++;
+        if (is_gga) {
+          if (g_gnss_gga_lines < 255u) g_gnss_gga_lines++;
           g_fix = f;
           if (f.fix > 0) {
             g_gnss_last_valid = f;
             g_gnss_last_valid_us = now_us;
             g_gnss_valid_ever = true;
           }
-          portEXIT_CRITICAL(&g_gnss_mux);
         }
+        portEXIT_CRITICAL(&g_gnss_mux);
         g_nmea_len = 0;
       }
     } else if (g_nmea_len < (int)sizeof(g_nmea) - 1) {
       g_nmea[g_nmea_len++] = c;
+      if (g_nmea_len == (int)sizeof(g_nmea) - 1) {
+        portENTER_CRITICAL(&g_gnss_mux);
+        if (g_gnss_sample[0] == '\0') gnss_save_sample_locked(g_nmea, g_nmea_len);
+        portEXIT_CRITICAL(&g_gnss_mux);
+      }
     }
+  }
+
+  static uint32_t s_last_gnss_log_ms = 0;
+  uint32_t now_ms = millis();
+  if (now_ms - s_last_gnss_log_ms >= 10000u) {
+    s_last_gnss_log_ms = now_ms;
+    uint32_t rx;
+    uint16_t lines;
+    uint8_t gga;
+    gnss_fix_t cur;
+    char sample[73];
+    portENTER_CRITICAL(&g_gnss_mux);
+    rx = g_gnss_uart_bytes;
+    lines = g_gnss_nmea_lines;
+    gga = g_gnss_gga_lines;
+    cur = g_fix;
+    memcpy(sample, g_gnss_sample, sizeof(sample));
+    portEXIT_CRITICAL(&g_gnss_mux);
+    Serial.printf("[GNSS] rx=%lu lines=%u gga=%u fix=%u sats=%u sample=\"%s\"\n",
+                  (unsigned long)rx, (unsigned)lines, (unsigned)gga,
+                  (unsigned)cur.fix, (unsigned)cur.sats,
+                  (rx == 0u) ? "" : sample);
   }
 }
 
@@ -1744,6 +1814,7 @@ static void hk_write_power(const uint8_t* payload, size_t len,
     if (mask != 0x0F) ack->status = HSPI_PWR_BUSY;
     Serial.printf("[GW][PWR] 传感器进待机 mask=0x%02X（IMU/气压/地磁/SHT40）\n", mask);
   } else if (want_active) {
+    if (g_sensors_standby) g_dps_wake_sync = true;
     uint8_t mask = sensors_set_standby(g_dps, g_qmi, g_qmc, false);
     g_sensors_standby = false;
     s_tca_int_latched = false;   /* S3 已醒并恢复工作，重武装 TCA_INT */

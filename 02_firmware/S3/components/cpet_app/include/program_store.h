@@ -226,6 +226,7 @@ public:
     app_invoke_sink_ = fn;
     app_invoke_user_ = user;
   }
+  void set_ai_perm_mode(uint8_t mode) { ai_perm_mode_ = (mode <= 2u) ? mode : 1u; }
   resource_arbiter_t* arbiter() const { return arbiter_; }
 
   /** 本次运行已推进的片数（观察用）。 */
@@ -275,6 +276,7 @@ private:
   /* v0.8.83：app_invoke 的执行汇点（默认空 = 空操作，行为不变）。 */
   int (*app_invoke_sink_)(const char*, const char*, void*) = nullptr;
   void* app_invoke_user_ = nullptr;
+  uint8_t ai_perm_mode_ = 1u;
   /* 切片调度的运行态。Resume 约 1.2 KB —— 作为成员驻留 BSS，不进栈。 */
   bool               run_busy_ = false;
   bool               run_ready_ = false;

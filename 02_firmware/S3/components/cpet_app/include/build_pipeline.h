@@ -30,6 +30,7 @@ typedef enum {
 typedef struct {
     bpipe_state_t state;
     uint8_t       repair_round;        /**< 已执行的修复轮数 (0..BUILD_MAX_REPAIR_ROUNDS) */
+    uint8_t       ai_perm_mode;        /**< MCP 三档权限模式 (0=极简, 1=标准, 2=创造) */
     char          app_id[24];
     char          user_spec[192];
     char          first_error[160];    /**< 初次失败原因（修复成功后自动沉淀入 kb_store 错题本） */

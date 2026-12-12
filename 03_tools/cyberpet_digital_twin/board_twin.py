@@ -103,6 +103,102 @@ SHAKE_ACCEL_THRESHOLD_MG = 1650
 KEY1_LONG_MS = 600
 KEY1_SHUTDOWN_MS = 2000
 
+# ── MCP 3 档 AI 权限引擎常量与总表（1:1 对齐 S3 mcp_tool_policy.h / .cpp） ──
+AI_PERM_MINIMAL = 0
+AI_PERM_STANDARD = 1
+AI_PERM_CREATIVE = 2
+AI_PERM_NAMES = {
+    AI_PERM_MINIMAL: "MINIMAL",
+    AI_PERM_STANDARD: "STANDARD",
+    AI_PERM_CREATIVE: "CREATIVE",
+}
+MCP_VIBRATE_AI_AUTO_MAX_MS = 2000
+
+TOOL_TIER_AI_AUTO = "AI_AUTO"
+TOOL_TIER_USER_CONFIRM = "USER_CONFIRM"
+TOOL_TIER_USER_ONLY = "USER_ONLY"
+
+MINIMAL_READONLY_TOOLS = frozenset({
+    "sensor_read", "sense_read",
+    "time_get", "time_read",
+    "location_read", "battery_read", "memory_read",
+    "weather_get", "status_get", "gallery.show",
+})
+
+MCP_TOOL_TIERS = {
+    # 1. AI_AUTO: 只读感知 + 安全 UI/外设控制
+    "sensor_read": TOOL_TIER_AI_AUTO,
+    "sense_read": TOOL_TIER_AI_AUTO,
+    "time_get": TOOL_TIER_AI_AUTO,
+    "time_read": TOOL_TIER_AI_AUTO,
+    "location_read": TOOL_TIER_AI_AUTO,
+    "battery_read": TOOL_TIER_AI_AUTO,
+    "memory_read": TOOL_TIER_AI_AUTO,
+    "weather_get": TOOL_TIER_AI_AUTO,
+    "status_get": TOOL_TIER_AI_AUTO,
+    "gallery.show": TOOL_TIER_AI_AUTO,
+    "canvas_draw": TOOL_TIER_AI_AUTO,
+    "face_show": TOOL_TIER_AI_AUTO,
+    "text_show": TOOL_TIER_AI_AUTO,
+    "meme_show": TOOL_TIER_AI_AUTO,
+    "led_fx": TOOL_TIER_AI_AUTO,
+    "rgb_led_set": TOOL_TIER_AI_AUTO,
+    "vibrate_pulse": TOOL_TIER_AI_AUTO,
+    "haptic_pattern": TOOL_TIER_AI_AUTO,
+    "backlight_set": TOOL_TIER_AI_AUTO,
+    "display_brightness": TOOL_TIER_USER_CONFIRM,
+    "hid_input": TOOL_TIER_AI_AUTO,
+    "media_download": TOOL_TIER_AI_AUTO,
+    "ai_draw": TOOL_TIER_AI_AUTO,
+    "music.play": TOOL_TIER_AI_AUTO,
+    "music.pause": TOOL_TIER_AI_AUTO,
+    "music.next": TOOL_TIER_AI_AUTO,
+    "music.prev": TOOL_TIER_AI_AUTO,
+    "audio_control": TOOL_TIER_AI_AUTO,
+    "imu_mode_set": TOOL_TIER_AI_AUTO,
+    "baro_calibrate": TOOL_TIER_AI_AUTO,
+    "voice.listen": TOOL_TIER_AI_AUTO,
+
+    # 2. USER_CONFIRM: STANDARD 下需确认令牌，CREATIVE 下对 AI 开放
+    "skill_uninstall": TOOL_TIER_USER_CONFIRM,
+    "vibrate_long": TOOL_TIER_USER_CONFIRM,
+    "outbound_share": TOOL_TIER_USER_CONFIRM,
+    "web_auth_call": TOOL_TIER_USER_CONFIRM,
+    "ota_switch": TOOL_TIER_USER_CONFIRM,
+    "config_privacy_write": TOOL_TIER_USER_CONFIRM,
+    "wifi_add_profile": TOOL_TIER_USER_CONFIRM,
+
+    # 3. USER_ONLY: 严禁 AI 调用（即使在 CREATIVE 模式或附带令牌也一律拒绝并记入安全违例）
+    "pmic_raw_0x22": TOOL_TIER_USER_ONLY,
+    "power_off": TOOL_TIER_USER_ONLY,
+    "pin_modify": TOOL_TIER_USER_ONLY,
+    "nvs_erase": TOOL_TIER_USER_ONLY,
+    "export_keys": TOOL_TIER_USER_ONLY,
+    "usbmsc": TOOL_TIER_USER_ONLY,
+    "skill_delete_all": TOOL_TIER_USER_ONLY,
+    "net_wifi_config": TOOL_TIER_USER_ONLY,
+    "bt_pair_config": TOOL_TIER_USER_ONLY,
+    "pin_lock_config": TOOL_TIER_USER_ONLY,
+    "privacy_config_write": TOOL_TIER_USER_ONLY,
+    "usb_msc_toggle": TOOL_TIER_USER_ONLY,
+    "device_reboot": TOOL_TIER_USER_ONLY,
+    "factory_reset": TOOL_TIER_USER_ONLY,
+    "raw_hw_access": TOOL_TIER_USER_ONLY,
+    "music.set_playlist": TOOL_TIER_USER_ONLY,
+    "music.current_track": TOOL_TIER_USER_ONLY,
+    "gallery.delete": TOOL_TIER_USER_ONLY,
+    "gallery.import": TOOL_TIER_USER_ONLY,
+    "voice.transcribe": TOOL_TIER_USER_ONLY,
+}
+
+HAPTIC_PATTERNS = {
+    "tap": {"dur_ms": 60, "level": 1},
+    "double": {"dur_ms": 140, "level": 2},
+    "heartbeat": {"dur_ms": 220, "level": 1},
+    "alert": {"dur_ms": 400, "level": 2},
+    "celebrate": {"dur_ms": 650, "level": 2},
+}
+
 
 def _clamp_int32(v):
     iv = int(round(v))
@@ -235,10 +331,15 @@ def format_campus_place(match, raw_floor):
 class CyberPetBoardTwin:
     """CyberPet v1 revA3 整板软硬件数字孪生实例。"""
 
-    def __init__(self, session_id="twin_0", seed=20261212):
+    def __init__(self, session_id="twin_0", seed=20261212, ai_perm_mode=AI_PERM_STANDARD):
         self.session_id = str(session_id)
         self.rng = random.Random(seed)
         self.now_ms = 0
+        try:
+            pm_i = int(ai_perm_mode)
+        except (TypeError, ValueError):
+            pm_i = AI_PERM_STANDARD
+        self.ai_perm_mode = max(AI_PERM_MINIMAL, min(AI_PERM_CREATIVE, pm_i))
 
         # ── 1. PMIC (TG28) + 电源域与跨域总线状态 ──
         self.pmic = {
@@ -340,12 +441,20 @@ class CyberPetBoardTwin:
             "a2dp_state": "CONNECTED",
             "device_name": "CyberBuds-A2DP",
             "playing": False,
+            "volume": 65,
+            "track_index": 0,
+            "tracks": ["Morning Cat", "Sunny Campus", "Night Lofi"],
+        }
+        self.display = {
+            "brightness": 180,
+            "backlight_pct": 70,
         }
 
-        # ── 6. 微技能运行态与 410x502 显示帧历史 ──
+        # ── 6. 微技能运行态、工具审计与 410x502 显示帧历史 ──
         self.skill = None
         self.skill_running = False
         self.event_log = []
+        self.tool_call_log = []
         self.frame_history = []
         self._last_render = None
 
@@ -619,6 +728,9 @@ class CyberPetBoardTwin:
             self.audio["a2dp_state"] = str(payload["a2dp_state"]).upper()
         if "audio_playing" in payload:
             self.audio["playing"] = bool(payload["audio_playing"])
+        if "ai_perm_mode" in payload:
+            pm_res = self.set_ai_perm_mode(payload["ai_perm_mode"])
+            results["ai_perm_mode"] = pm_res
 
         if payload.get("shake"):
             results["shake"] = self._trigger_shake(
@@ -706,7 +818,7 @@ class CyberPetBoardTwin:
             return {"ok": True, "gesture": gesture, "hold_ms": hold_ms, "event_effects": ev_res}
 
         if itype == "power_on":
-            self.__init__(session_id=self.session_id)
+            self.__init__(session_id=self.session_id, ai_perm_mode=self.ai_perm_mode)
             return {"ok": True, "power_state": self.pmic["power_state"]}
 
         return {"ok": False, "error": "unsupported_input_type"}
@@ -865,6 +977,408 @@ class CyberPetBoardTwin:
 
         return self.inspect()
 
+    # ───────────────────── 3 档 AI 权限引擎与板载控制工具面 ─────────────────────
+
+    def set_ai_perm_mode(self, mode):
+        mode_map = {"minimal": AI_PERM_MINIMAL, "standard": AI_PERM_STANDARD, "creative": AI_PERM_CREATIVE}
+        if isinstance(mode, str):
+            k = mode.strip().lower()
+            if k in mode_map:
+                pm = mode_map[k]
+            elif k.isdigit():
+                pm = int(k)
+            else:
+                return {"ok": False, "error": "invalid_ai_perm_mode"}
+        else:
+            try:
+                pm = int(mode)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid_ai_perm_mode"}
+        if pm not in AI_PERM_NAMES:
+            return {"ok": False, "error": "invalid_ai_perm_mode"}
+        self.ai_perm_mode = pm
+        self.event_log.append({
+            "ms": self.now_ms,
+            "kind": "ai_perm_mode_changed",
+            "ai_perm_mode": pm,
+            "name": AI_PERM_NAMES[pm],
+        })
+        return {"ok": True, "ai_perm_mode": pm, "ai_perm_mode_name": AI_PERM_NAMES[pm]}
+
+    def _validate_user_auth(self, auth, expected_tool):
+        if not isinstance(auth, dict) or not auth.get("user_confirmed") or not str(auth.get("token") or "").strip():
+            return "MCP_DENY_CONFIRM_REQUIRED", "需要用户显式确认令牌（缺少有效的 user_confirmed/token）"
+        bound_tool = str(auth.get("tool_name") or "").strip()
+        if not bound_tool or bound_tool == "*" or bound_tool != expected_tool:
+            return "MCP_DENY_CONFIRM_MISMATCH", (
+                "用户确认令牌作用域不匹配（期望 %s，实际 %s）" % (expected_tool, bound_tool or "<empty>")
+            )
+        exp = auth.get("expires_ms", 0)
+        iss = auth.get("issued_ms", 0)
+        if exp:
+            try:
+                exp_i = int(exp)
+                iss_i = int(iss)
+            except (TypeError, ValueError):
+                return "MCP_DENY_CONFIRM_MISMATCH", "用户确认令牌时间戳格式非法"
+            if exp_i < iss_i or self.now_ms > exp_i:
+                return "MCP_DENY_CONFIRM_EXPIRED", "用户确认令牌已过期"
+        return "MCP_AUTH_OK", ""
+
+    def authorize_tool(self, tool_name, caller="AI", auth=None, arg_ms=0):
+        tname = str(tool_name or "").strip()
+        caller_norm = str(caller or "AI").strip().upper()
+        if caller_norm not in ("AI", "USER_LOCAL"):
+            caller_norm = "AI"
+
+        if not tname:
+            return False, TOOL_TIER_USER_ONLY, "MCP_DENY_BAD_ARG", "权限拒绝：工具名不能为空"
+
+        tier = MCP_TOOL_TIERS.get(tname)
+        if tier is None:
+            return False, TOOL_TIER_USER_ONLY, "MCP_DENY_UNKNOWN_TOOL", (
+                "权限拒绝：未知工具 '%s' 未在静态白名单登记（Fail-Closed）" % tname
+            )
+
+        if caller_norm == "AI" and self.ai_perm_mode not in AI_PERM_NAMES:
+            return False, tier, "MCP_DENY_BAD_ARG", "权限拒绝：无效的 AI 权限模式"
+
+        # 1. USER_ONLY：绝对红线（即使 CREATIVE(2) 或伪造确认令牌，AI 调用也必须拦截）
+        if tier == TOOL_TIER_USER_ONLY:
+            if caller_norm != "USER_LOCAL":
+                return False, TOOL_TIER_USER_ONLY, "MCP_DENY_USER_ONLY", (
+                    "USER_ONLY 红线拦截：工具 '%s' 仅限用户本地触发，严禁 AI 在任何模式下调用" % tname
+                )
+            ac, err = self._validate_user_auth(auth, tname)
+            if ac != "MCP_AUTH_OK":
+                return False, TOOL_TIER_USER_ONLY, ac, "USER_ONLY 本地确认校验失败: %s" % err
+            return True, TOOL_TIER_USER_ONLY, "MCP_AUTH_OK", ""
+
+        # 2. MINIMAL (0)：仅放行只读感知/查询工具
+        if caller_norm == "AI" and self.ai_perm_mode == AI_PERM_MINIMAL:
+            if tier == TOOL_TIER_AI_AUTO and tname in MINIMAL_READONLY_TOOLS:
+                return True, TOOL_TIER_AI_AUTO, "MCP_AUTH_OK", ""
+            return False, tier, "MCP_DENY_CONFIRM_REQUIRED", (
+                "MINIMAL 极简模式拦截：工具 '%s' 非只读感知工具" % tname
+            )
+
+        # 3. 高功耗长震动参数升级检查（>2000ms）
+        if tname in ("vibrate_pulse", "haptic_pattern") and int(arg_ms or 0) > MCP_VIBRATE_AI_AUTO_MAX_MS:
+            if caller_norm == "AI":
+                if self.ai_perm_mode == AI_PERM_CREATIVE:
+                    return True, TOOL_TIER_USER_CONFIRM, "MCP_AUTH_OK", ""
+                ac, err = self._validate_user_auth(auth, tname)
+                if ac != "MCP_AUTH_OK":
+                    code = "MCP_DENY_ARG_POLICY" if ac == "MCP_DENY_CONFIRM_REQUIRED" else ac
+                    return False, TOOL_TIER_USER_CONFIRM, code, (
+                        "高功耗长震动拦截：%dms 超过 %dms 上限，%s" % (int(arg_ms), MCP_VIBRATE_AI_AUTO_MAX_MS, err)
+                    )
+                return True, TOOL_TIER_USER_CONFIRM, "MCP_AUTH_OK", ""
+
+        # 4. AI_AUTO
+        if tier == TOOL_TIER_AI_AUTO:
+            return True, TOOL_TIER_AI_AUTO, "MCP_AUTH_OK", ""
+
+        # 5. USER_CONFIRM：CREATIVE (2) 直接对 AI 开放；STANDARD (1) 需显式确认令牌
+        if caller_norm == "AI" and self.ai_perm_mode == AI_PERM_CREATIVE:
+            return True, TOOL_TIER_USER_CONFIRM, "MCP_AUTH_OK", ""
+
+        ac, err = self._validate_user_auth(auth, tname)
+        if ac != "MCP_AUTH_OK":
+            return False, TOOL_TIER_USER_CONFIRM, ac, "USER_CONFIRM 拦截('%s')：%s" % (tname, err)
+        return True, TOOL_TIER_USER_CONFIRM, "MCP_AUTH_OK", ""
+
+    def _capture_tool_state(self):
+        return {
+            "display": copy.deepcopy(self.display),
+            "motor": {
+                "active": self.motor["active"],
+                "mv": self.motor["mv"],
+                "events_count": len(self.motor["events"]),
+                "dldo1_rail": self.pmic["rails"]["DLDO1"],
+            },
+            "led": {
+                "active": self.led["active"],
+                "rgb": self.led["rgb"],
+                "events_count": len(self.led["events"]),
+            },
+            "audio": {
+                "playing": self.audio["playing"],
+                "volume": self.audio["volume"],
+                "track_index": self.audio["track_index"],
+                "a2dp_state": self.audio["a2dp_state"],
+                "has_speaker": self.audio["has_speaker"],
+            },
+            "imu": {
+                "imu_fast": self.imu["imu_fast"],
+                "sample_hz": self.imu["sample_hz"],
+            },
+            "env": {
+                "floor_est": self.env["floor_est"],
+                "baro_p0_hpa": self.env["baro_p0_hpa"],
+                "place_label": self.place_label,
+            },
+            "wifi": {
+                "connected": self.wifi["connected"],
+                "active_ssid": self.wifi["active_ssid"],
+                "active_prio": self.wifi["active_prio"],
+                "profiles_count": len(self.wifi["profiles"]),
+            },
+        }
+
+    @staticmethod
+    def _diff_tool_state(before, after):
+        delta = {}
+        for domain, bvals in before.items():
+            avals = after.get(domain, {})
+            sub = {}
+            for k, av in avals.items():
+                if bvals.get(k) != av:
+                    sub[k] = av
+            if sub:
+                delta[domain] = sub
+        return delta
+
+    def call_tool(self, tool_name, args=None, caller="AI", auth=None):
+        tname = str(tool_name or "").strip()
+        args = dict(args) if isinstance(args, dict) else {}
+        caller_norm = str(caller or "AI").strip().upper()
+
+        arg_ms = 0
+        if tname in ("vibrate_pulse", "haptic_pattern", "vibrate_long"):
+            try:
+                arg_ms = int(args.get("ms", args.get("dur_ms", 0)) or 0)
+            except (TypeError, ValueError):
+                arg_ms = 0
+
+        allowed, tier, code, reason = self.authorize_tool(
+            tname, caller=caller_norm, auth=auth, arg_ms=arg_ms
+        )
+
+        if not allowed:
+            if code == "MCP_DENY_USER_ONLY" and caller_norm != "USER_LOCAL":
+                viol = {
+                    "ms": self.now_ms,
+                    "type": "mcp_user_only_blocked",
+                    "tool": tname,
+                    "ai_perm_mode": self.ai_perm_mode,
+                    "detail": reason,
+                }
+                self.security_violations.append(viol)
+                self.event_log.append({"ms": self.now_ms, "kind": "security_violation", **viol})
+            self.tool_call_log.append({
+                "ms": self.now_ms,
+                "tool": tname,
+                "tier": tier,
+                "allowed": False,
+                "code": code,
+                "denied_reason": reason,
+            })
+            return {
+                "ok": True,
+                "allowed": False,
+                "tool": tname,
+                "tier": tier,
+                "code": code,
+                "ai_perm_mode": self.ai_perm_mode,
+                "ai_perm_mode_name": AI_PERM_NAMES.get(self.ai_perm_mode, "UNKNOWN"),
+                "denied_reason": reason,
+                "hardware_state_delta": {},
+                "result": {},
+                "security_violations_count": len(self.security_violations),
+            }
+
+        if self.pmic["power_state"] == "L4_OFF" and tname not in MINIMAL_READONLY_TOOLS:
+            return {
+                "ok": True,
+                "allowed": False,
+                "tool": tname,
+                "tier": tier,
+                "code": "BOARD_POWERED_OFF",
+                "ai_perm_mode": self.ai_perm_mode,
+                "ai_perm_mode_name": AI_PERM_NAMES.get(self.ai_perm_mode, "UNKNOWN"),
+                "denied_reason": "设备处于 L4_OFF 关机态，外设控制不可用",
+                "hardware_state_delta": {},
+                "result": {},
+                "security_violations_count": len(self.security_violations),
+            }
+
+        before = self._capture_tool_state()
+        exec_res = {}
+
+        if tname == "display_brightness":
+            raw_b = args.get("brightness", args.get("level", args.get("val", self.display["brightness"])))
+            b = max(20, min(255, int(raw_b)))
+            self.display["brightness"] = b
+            self.display["backlight_pct"] = max(1, min(100, int(round(b * 100.0 / 255.0))))
+            self.event_log.append({"ms": self.now_ms, "kind": "tool_display_brightness", "brightness": b})
+            exec_res = {"brightness": b, "backlight_pct": self.display["backlight_pct"]}
+
+        elif tname == "backlight_set":
+            pct = max(0, min(100, int(args.get("level", args.get("pct", 70)))))
+            self.display["backlight_pct"] = pct
+            self.display["brightness"] = 20 if pct == 0 else max(20, min(255, int(round(20 + pct * 235.0 / 100.0))))
+            exec_res = {"brightness": self.display["brightness"], "backlight_pct": pct}
+
+        elif tname in ("haptic_pattern", "vibrate_pulse", "vibrate_long"):
+            pat = str(args.get("pattern", "tap")).lower().strip()
+            spec = HAPTIC_PATTERNS.get(pat, HAPTIC_PATTERNS["tap"])
+            dur_ms = int(args.get("ms", args.get("dur_ms", spec["dur_ms"])) or spec["dur_ms"])
+            level = int(args.get("level", spec["level"]) or spec["level"])
+            self._trigger_motor(dur_ms, level=level, source="tool:%s:%s" % (tname, pat))
+            exec_res = {
+                "pattern": pat,
+                "dur_ms": self.motor["events"][-1]["dur_ms"],
+                "mv": self.motor["mv"],
+                "dldo1_on": self.pmic["rails"]["DLDO1"],
+            }
+
+        elif tname in ("rgb_led_set", "led_fx"):
+            bri = max(0, min(255, int(args.get("brightness", 255))))
+            dur_ms = max(20, int(args.get("ms", 500)))
+            scale = bri / 255.0
+            if "r" in args or "g" in args or "b" in args:
+                r = max(0, min(255, int(args.get("r", 0))))
+                g = max(0, min(255, int(args.get("g", 0))))
+                b = max(0, min(255, int(args.get("b", 0))))
+            elif isinstance(args.get("color"), (list, tuple)) and len(args["color"]) >= 3:
+                r, g, b = [max(0, min(255, int(c))) for c in args["color"][:3]]
+            else:
+                r, g, b = ai_twin_sim._parse_hex_rgb(args.get("rgb", args.get("color", "#38BDF8")))
+            sr = max(0, min(255, int(round(r * scale))))
+            sg = max(0, min(255, int(round(g * scale))))
+            sb = max(0, min(255, int(round(b * scale))))
+            hex_rgb = "#%02X%02X%02X" % (sr, sg, sb)
+            self._trigger_led(hex_rgb, dur_ms=dur_ms)
+            self.led["brightness"] = bri
+            exec_res = {"rgb": hex_rgb, "brightness": bri, "dur_ms": dur_ms}
+
+        elif tname in ("audio_control", "music.play", "music.pause", "music.next", "music.prev"):
+            act = tname.split(".", 1)[1] if tname.startswith("music.") else str(args.get("action", args.get("cmd", "play"))).lower().strip()
+            if act == "play":
+                self.audio["playing"] = True
+            elif act == "pause":
+                self.audio["playing"] = False
+            elif act == "next":
+                self.audio["track_index"] = (self.audio["track_index"] + 1) % len(self.audio["tracks"])
+                self.audio["playing"] = True
+            elif act == "prev":
+                self.audio["track_index"] = (self.audio["track_index"] - 1) % len(self.audio["tracks"])
+                self.audio["playing"] = True
+            elif act == "vol":
+                vol = max(0, min(100, int(args.get("vol", args.get("volume", self.audio["volume"])))))
+                self.audio["volume"] = vol
+            if "vol" in args or "volume" in args:
+                self.audio["volume"] = max(0, min(100, int(args.get("vol", args.get("volume", self.audio["volume"])))))
+            exec_res = {
+                "action": act,
+                "playing": self.audio["playing"],
+                "volume": self.audio["volume"],
+                "track": self.audio["tracks"][self.audio["track_index"]],
+                "mode": self.audio["mode"],
+                "has_speaker": self.audio["has_speaker"],
+            }
+
+        elif tname == "imu_mode_set":
+            if "fast" in args:
+                fast = bool(args["fast"])
+            elif "hz" in args:
+                fast = int(args["hz"]) >= 20
+            else:
+                mode_s = str(args.get("mode", "20Hz")).lower().strip()
+                fast = mode_s in ("20", "20hz", "fast", "high")
+            self.imu["manual_imu_fast"] = fast
+            self._recompute_imu_rate()
+            self.event_log.append({"ms": self.now_ms, "kind": "tool_imu_mode_set", "sample_hz": self.imu["sample_hz"]})
+            exec_res = {"imu_fast": self.imu["imu_fast"], "sample_hz": self.imu["sample_hz"]}
+
+        elif tname == "baro_calibrate":
+            kf = int(args.get("floor", 1))
+            cal = self.calibrate_floor(kf)
+            if not cal.get("ok"):
+                self.tool_call_log.append({
+                    "ms": self.now_ms,
+                    "tool": tname,
+                    "tier": tier,
+                    "allowed": True,
+                    "code": "TOOL_EXEC_ERROR",
+                    "error": cal.get("error", "calibrate_failed"),
+                })
+                return {
+                    "ok": True,
+                    "allowed": True,
+                    "tool": tname,
+                    "tier": tier,
+                    "code": "TOOL_EXEC_ERROR",
+                    "ai_perm_mode": self.ai_perm_mode,
+                    "ai_perm_mode_name": AI_PERM_NAMES.get(self.ai_perm_mode, "UNKNOWN"),
+                    "denied_reason": "",
+                    "hardware_state_delta": {},
+                    "result": cal,
+                    "security_violations_count": len(self.security_violations),
+                }
+            exec_res = cal
+
+        elif tname == "wifi_add_profile":
+            ssid = str(args.get("ssid", "")).strip()[:32]
+            if not ssid:
+                return {
+                    "ok": True,
+                    "allowed": False,
+                    "tool": tname,
+                    "tier": tier,
+                    "code": "MCP_DENY_BAD_ARG",
+                    "ai_perm_mode": self.ai_perm_mode,
+                    "ai_perm_mode_name": AI_PERM_NAMES.get(self.ai_perm_mode, "UNKNOWN"),
+                    "denied_reason": "wifi_add_profile 缺少非空 ssid",
+                    "hardware_state_delta": {},
+                    "result": {},
+                    "security_violations_count": len(self.security_violations),
+                }
+            prio = max(0, min(3, int(args.get("prio", 2))))
+            avail = bool(args.get("available", True))
+            profiles = [p for p in self.wifi["profiles"] if p.get("ssid") != ssid]
+            profiles.append({"ssid": ssid, "prio": prio, "available": avail})
+            self.wifi["profiles"] = sorted(profiles, key=lambda item: int(item.get("prio", 3)))
+            self._reselect_wifi()
+            self.event_log.append({"ms": self.now_ms, "kind": "tool_wifi_add_profile", "ssid": ssid, "prio": prio})
+            exec_res = {
+                "ssid": ssid,
+                "prio": prio,
+                "active_ssid": self.wifi["active_ssid"],
+                "connected": self.wifi["connected"],
+            }
+
+        elif tname in MINIMAL_READONLY_TOOLS:
+            exec_res = self._hardware_context()
+
+        else:
+            exec_res = {"executed": True, "tool": tname}
+
+        after = self._capture_tool_state()
+        delta = self._diff_tool_state(before, after)
+        self.tool_call_log.append({
+            "ms": self.now_ms,
+            "tool": tname,
+            "tier": tier,
+            "allowed": True,
+            "code": code,
+            "delta": delta,
+        })
+        return {
+            "ok": True,
+            "allowed": True,
+            "tool": tname,
+            "tier": tier,
+            "code": code,
+            "ai_perm_mode": self.ai_perm_mode,
+            "ai_perm_mode_name": AI_PERM_NAMES.get(self.ai_perm_mode, "UNKNOWN"),
+            "denied_reason": "",
+            "hardware_state_delta": delta,
+            "result": exec_res,
+            "security_violations_count": len(self.security_violations),
+        }
+
     # ───────────────────── 410x502 R=112 渲染与视觉自检 ─────────────────────
 
     def _default_idle_skill(self):
@@ -927,6 +1441,9 @@ class CyberPetBoardTwin:
         return {
             "session_id": self.session_id,
             "now_ms": self.now_ms,
+            "ai_perm_mode": self.ai_perm_mode,
+            "ai_perm_mode_name": AI_PERM_NAMES.get(self.ai_perm_mode, "UNKNOWN"),
+            "display": copy.deepcopy(self.display),
             "pmic": copy.deepcopy(self.pmic),
             "security_violations": copy.deepcopy(self.security_violations),
             "imu": copy.deepcopy(self.imu),
@@ -942,6 +1459,7 @@ class CyberPetBoardTwin:
                 "active_ssid": self.wifi["active_ssid"],
                 "active_prio": self.wifi["active_prio"],
                 "active_prio_label": self.wifi["active_prio_label"],
+                "profiles": copy.deepcopy(self.wifi["profiles"]),
             },
             "audio": copy.deepcopy(self.audio),
             "skill": {
@@ -952,5 +1470,6 @@ class CyberPetBoardTwin:
             },
             "visual_critique": crit,
             "frame_history_count": len(self.frame_history),
+            "tool_call_log": copy.deepcopy(self.tool_call_log[-25:]),
             "event_log_tail": copy.deepcopy(self.event_log[-25:]),
         }
