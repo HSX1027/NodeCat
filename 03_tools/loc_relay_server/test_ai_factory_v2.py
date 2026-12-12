@@ -30,6 +30,7 @@ if THIS_DIR not in sys.path:
     sys.path.insert(0, THIS_DIR)
 
 from server import create_server
+import ai_twin_sim
 
 
 class FakeClock:
@@ -485,6 +486,57 @@ def run_tests():
         finally:
             httpd3.shutdown()
             httpd3.server_close()
+
+    # ── Part 4: ai_twin_sim 环境变量回退、llm_mode/vlm_mode 显式标识与 Case A 三帧状态区分 ──
+    env_keys = ("LLM_API_KEY", "CPET_LLM_API_KEY", "DEEPSEEK_API_KEY", "LLM_API_URL", "CPET_LLM_API_URL",
+                "VLM_API_KEY", "CPET_VLM_API_KEY", "VLM_API_URL", "CPET_VLM_API_URL")
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        for k in env_keys:
+            os.environ.pop(k, None)
+        os.environ["DEEPSEEK_API_KEY"] = "sk-test-deepseek-only"
+        k1, u1, _ = ai_twin_sim._resolve_llm_config()
+        os.environ["CPET_LLM_API_KEY"] = "sk-test-cpet"
+        k2, u2, _ = ai_twin_sim._resolve_llm_config()
+        os.environ["LLM_API_KEY"] = "sk-test-primary"
+        k3, u3, _ = ai_twin_sim._resolve_llm_config()
+        os.environ["CPET_VLM_API_KEY"] = "vlm-cpet-tok"
+        vk, _, _ = ai_twin_sim._resolve_vlm_config()
+        check(
+            k1 == "sk-test-deepseek-only" and u1 == "https://api.deepseek.com/chat/completions"
+            and k2 == "sk-test-cpet" and u2 == "https://api.deepseek.com/chat/completions"
+            and k3 == "sk-test-primary" and u3 == "https://api.deepseek.com/chat/completions"
+            and vk == "vlm-cpet-tok",
+            "LLM/VLM 环境变量回退链 (LLM_API_KEY->CPET_LLM_API_KEY->DEEPSEEK_API_KEY + 默认 DeepSeek URL) 通过",
+        )
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    for k in ("LLM_API_KEY", "CPET_LLM_API_KEY", "DEEPSEEK_API_KEY", "VLM_API_KEY", "CPET_VLM_API_KEY"):
+        saved_env.setdefault(k, os.environ.get(k))
+    saved_loop = {k: os.environ.pop(k, None) for k in ("LLM_API_KEY", "CPET_LLM_API_KEY", "DEEPSEEK_API_KEY", "VLM_API_KEY", "CPET_VLM_API_KEY")}
+    try:
+        sim_case_a = ai_twin_sim.run_twin_sim_loop("摇一摇幸运骰子")
+        r_a = ai_twin_sim.render_skill_frames(sim_case_a["skill_bundle"])
+        st_a = r_a.get("states") or []
+        d0 = st_a[0].get("dice") if len(st_a) > 0 else None
+        d1 = st_a[1].get("dice") if len(st_a) > 1 else None
+        d2 = st_a[2].get("dice") if len(st_a) > 2 else None
+        check(
+            sim_case_a.get("llm_mode") == "local_fallback"
+            and sim_case_a.get("vlm_mode") == "heuristic_bbox"
+            and sim_case_a.get("passed") is True
+            and len(st_a) == 3 and len({d0, d1, d2}) == 3,
+            "Case A 三帧主数值真实区分 (%s -> %s -> %s) 且显式回报 llm_mode/vlm_mode" % (d0, d1, d2),
+        )
+    finally:
+        for k, v in saved_loop.items():
+            if v is not None:
+                os.environ[k] = v
 
     print("========================================")
     print("  结果: %d 通过 / %d 失败" % (passed, failed))

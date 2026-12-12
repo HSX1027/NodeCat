@@ -10,6 +10,7 @@ CyberPet 数字孪生轻量 HTTP REST API（零外部依赖，Python 标准库 h
   - POST /v1/twin/{id}/tool        以 AI/USER_LOCAL 身份调用板子控制工具并返回 allowed / denied_reason / hardware_state_delta
   - POST /v1/twin/{id}/step        推进时钟 dt_ms
   - GET  /v1/twin/{id}/frame.png   导出 410x502 R=112 真机等效 PNG 画面
+  - GET  /v1/twin/{id}/summary     获取精炼摘要 JSON（屏幕/传感/外设事件/权限档位/违例数）
   - GET  /v1/twin/{id}/inspect     获取完整硬件态、安全违例与视觉自检 JSON
 """
 
@@ -117,6 +118,9 @@ def _make_handler(store):
                 return
             if action == "frame.png":
                 _send_png(self, twin.get_frame_png())
+                return
+            if action == "summary":
+                _send_json(self, 200, {"ok": True, "summary": twin.summary()})
                 return
             if action == "inspect":
                 _send_json(self, 200, {"ok": True, "state": twin.inspect()})

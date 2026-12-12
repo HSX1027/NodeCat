@@ -89,8 +89,32 @@ def main():
     twin.update_sensors({"raw_pressure": -8388608})
     twin.update_sensors({"pressure_hpa": 0.0})
     check(
-        twin.env["pressure_hpa"] == p_before and twin.env["baro_guard_hits"] == 3,
-        "DPS368 rawP==0 / -8388608 / 0.0hPa 脏值全部拒收并保留原有效气压",
+        twin.env["pressure_hpa"] == p_before
+        and twin.env["baro_guard_hits"] == 3
+        and twin.env["auto_reinit_count"] >= 3
+        and twin.env["meas_cfg"] == 0x07,
+        "DPS368 rawP==0 / -8388608 / 0.0hPa 脏值拒收且触发 auto_reinit 恢复 MEAS_CFG=0x07",
+    )
+
+    # 验证可选住宅层高 floor_height_m=3.0m 与 GNSS 原始诊断字段 (nmea_lines/gga_lines/raw_uart_rx/antenna_ok)
+    twin_res_baro = CyberPetBoardTwin(floor_height_m=3.0)
+    twin_res_baro.update_sensors({"pressure_hpa": 1013.25})
+    twin_res_baro.calibrate_floor(1)
+    twin_res_baro.update_sensors({"pressure_hpa": 1012.53})  # +6.0m -> 3F (2*3.0m)
+    check(
+        twin_res_baro.env["floor_height_m"] == 3.0 and twin_res_baro.env["floor_est"] == 3,
+        "DPS368 支持自定义 floor_height_m=3.0m 住宅层高估算 3F",
+    )
+
+    twin.update_sensors({"raw_uart_rx": False})
+    no_rx_ok = (twin.gnss["raw_uart_rx"] is False and twin.gnss["fix"] is False and twin.gnss["nmea_lines"] == 0)
+    twin.update_sensors({"raw_uart_rx": True, "antenna_ok": False})
+    no_ant_ok = (twin.gnss["raw_uart_rx"] is True and twin.gnss["antenna_ok"] is False and twin.gnss["fix"] is False)
+    twin.update_sensors({"antenna_ok": True, "fix": True, "nmea_lines": 28, "gga_lines": 5})
+    check(
+        no_rx_ok and no_ant_ok
+        and twin.gnss["nmea_lines"] == 28 and twin.gnss["gga_lines"] == 5 and twin.gnss["antenna_ok"] is True,
+        "GNSS nmea_lines / gga_lines / raw_uart_rx / antenna_ok 诊断字段联动正常",
     )
 
     twin.update_sensors({"fix": True, "lat": 30.00090, "lon": 120.00192, "pressure_hpa": 1013.25})
@@ -223,6 +247,18 @@ def main():
             st_ins == 200 and crit.get("passed") is True and crit.get("score", 0) >= 85
             and ins["security_violations"] == [],
             "GET /v1/twin/{id}/inspect 返回完整状态且视觉验收 PASS (score=%s)" % crit.get("score"),
+        )
+
+        st_sum, _, raw_sum = http_req(base_url, "GET", "/v1/twin/%s/summary" % sid)
+        sum_obj = json.loads(raw_sum.decode("utf-8")).get("summary") or {}
+        ss = sum_obj.get("sensors") or {}
+        check(
+            st_sum == 200
+            and len(raw_sum) < len(raw_ins)
+            and "meas_cfg" in ss and "auto_reinit_count" in ss and "floor_height_m" in ss
+            and "nmea_lines" in ss and "gga_lines" in ss and "raw_uart_rx" in ss and "antenna_ok" in ss
+            and sum_obj.get("security_violations_count") == 0,
+            "GET /v1/twin/{id}/summary 返回精炼摘要 (%d B < %d B) 且含 DPS368/GNSS 诊断" % (len(raw_sum), len(raw_ins)),
         )
         # ── 5b. HTTP POST /v1/twin/{id}/tool 验证三档 AI 权限与板载控制工具 ──
         st_s0, _, _ = http_req(base_url, "POST", "/v1/twin/%s/sensors" % sid, {"ai_perm_mode": 0})

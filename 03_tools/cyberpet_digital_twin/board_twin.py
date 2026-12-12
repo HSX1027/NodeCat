@@ -331,7 +331,7 @@ def format_campus_place(match, raw_floor):
 class CyberPetBoardTwin:
     """CyberPet v1 revA3 整板软硬件数字孪生实例。"""
 
-    def __init__(self, session_id="twin_0", seed=20261212, ai_perm_mode=AI_PERM_STANDARD):
+    def __init__(self, session_id="twin_0", seed=20261212, ai_perm_mode=AI_PERM_STANDARD, floor_height_m=BARO_FLOOR_HEIGHT_M):
         self.session_id = str(session_id)
         self.rng = random.Random(seed)
         self.now_ms = 0
@@ -340,6 +340,11 @@ class CyberPetBoardTwin:
         except (TypeError, ValueError):
             pm_i = AI_PERM_STANDARD
         self.ai_perm_mode = max(AI_PERM_MINIMAL, min(AI_PERM_CREATIVE, pm_i))
+        try:
+            fh_m = float(floor_height_m)
+        except (TypeError, ValueError):
+            fh_m = BARO_FLOOR_HEIGHT_M
+        fh_m = round(max(2.2, min(6.0, fh_m)), 2)
 
         # ── 1. PMIC (TG28) + 电源域与跨域总线状态 ──
         self.pmic = {
@@ -404,6 +409,9 @@ class CyberPetBoardTwin:
             "baro_last_manual_cal_ms": 0,
             "baro_delta_h_m": 0.0,
             "floor_est": 1,
+            "floor_height_m": fh_m,
+            "meas_cfg": 0x07,
+            "auto_reinit_count": 0,
             "baro_guard_hits": 0,
         }
 
@@ -415,6 +423,10 @@ class CyberPetBoardTwin:
             "lat": 30.00090,  # 教学楼A中心附近
             "lon": 120.00192,
             "alt_m": 54.0,
+            "nmea_lines": 12,
+            "gga_lines": 2,
+            "raw_uart_rx": True,
+            "antenna_ok": True,
         }
         self.campus_match = match_campus_location(True, self.gnss["lat"], self.gnss["lon"])
         self.place_label = format_campus_place(self.campus_match, self.env["floor_est"])
@@ -589,7 +601,8 @@ class CyberPetBoardTwin:
             return {"ok": False, "error": "invalid_floor"}
         if not (BARO_PRESSURE_MIN_HPA <= cur_p <= BARO_PRESSURE_MAX_HPA):
             return {"ok": False, "error": "pressure_out_of_range"}
-        dh_known = float(_floor_to_idx(kf)) * BARO_FLOOR_HEIGHT_M
+        fh = float(self.env.get("floor_height_m", BARO_FLOOR_HEIGHT_M))
+        dh_known = float(_floor_to_idx(kf)) * fh
         ratio = 1.0 - dh_known / 44330.0
         if ratio <= 0.1:
             return {"ok": False, "error": "ratio_out_of_range"}
@@ -603,22 +616,23 @@ class CyberPetBoardTwin:
         self.env["baro_has_manual_cal"] = True
         self.env["baro_last_manual_cal_ms"] = self.now_ms
         self._update_location_and_baro()
-        return {"ok": True, "p0_hpa": self.env["baro_p0_hpa"], "floor": kf, "place": self.place_label}
+        return {"ok": True, "p0_hpa": self.env["baro_p0_hpa"], "floor": kf, "floor_height_m": fh, "place": self.place_label}
 
     def _update_baro_floor(self, p_hpa):
         if not self.env["baro_calibrated"]:
             return
+        fh = float(self.env.get("floor_height_m", BARO_FLOOR_HEIGHT_M))
         p0 = float(self.env["baro_p0_hpa"])
         dh = 44330.0 * (1.0 - (p_hpa / p0) ** 0.19029495)
         self.env["baro_delta_h_m"] = round(dh, 3)
         cur_f = int(self.env["floor_est"])
         if cur_f == 0:
-            idx = int(math.floor((dh + 0.5 * BARO_FLOOR_HEIGHT_M) / BARO_FLOOR_HEIGHT_M))
+            idx = int(math.floor((dh + 0.5 * fh) / fh))
         else:
             idx = _floor_to_idx(cur_f)
-            while dh > (idx + 0.5) * BARO_FLOOR_HEIGHT_M + BARO_FLOOR_HYSTERESIS_M:
+            while dh > (idx + 0.5) * fh + BARO_FLOOR_HYSTERESIS_M:
                 idx += 1
-            while dh < (idx - 0.5) * BARO_FLOOR_HEIGHT_M - BARO_FLOOR_HYSTERESIS_M:
+            while dh < (idx - 0.5) * fh - BARO_FLOOR_HYSTERESIS_M:
                 idx -= 1
         idx = max(-5, min(29, idx))
         self.env["floor_est"] = _idx_to_floor(idx)
@@ -672,30 +686,59 @@ class CyberPetBoardTwin:
         if "gyro_mdps" in payload and isinstance(payload["gyro_mdps"], list) and len(payload["gyro_mdps"]) == 3:
             self.imu["gyro_mdps"] = [_clamp_int32(v) for v in payload["gyro_mdps"]]
 
-        # DPS368 rawP==0 / 0x800000(-8388608) 防脏值守卫
+        if "floor_height_m" in payload:
+            fh_m = round(max(2.2, min(6.0, float(payload["floor_height_m"]))), 2)
+            self.env["floor_height_m"] = fh_m
+            self._update_baro_floor(float(self.env["pressure_hpa"]))
+
+        if "meas_cfg" in payload:
+            m_raw = payload["meas_cfg"]
+            m_val = int(m_raw, 16) if isinstance(m_raw, str) and m_raw.lower().startswith("0x") else int(m_raw)
+            self.env["meas_cfg"] = m_val & 0xFF
+
+        # DPS368 rawP==0 / 0x800000(-8388608) 防脏值守卫 + 自动切回连续模式/自愈重初始化
         if "raw_pressure" in payload:
             raw_p = int(payload["raw_pressure"])
             if raw_p == 0 or raw_p == -8388608:
                 self.env["baro_guard_hits"] += 1
+                self.env["auto_reinit_count"] += 1
+                self.env["meas_cfg"] = 0x07
                 self.event_log.append({
                     "ms": self.now_ms,
                     "kind": "dps368_dirty_raw_rejected",
                     "raw_pressure": raw_p,
                     "kept_pressure_hpa": self.env["pressure_hpa"],
+                    "auto_reinit_count": self.env["auto_reinit_count"],
                 })
                 results["baro_guarded"] = True
+                results["baro_auto_reinit"] = True
+
+        if payload.get("wake_dps368") or ((self.env["meas_cfg"] & 0x07) != 0x07 and "pressure_hpa" in payload):
+            self.env["auto_reinit_count"] += 1
+            self.env["meas_cfg"] = 0x07
+            self.event_log.append({
+                "ms": self.now_ms,
+                "kind": "dps368_auto_reinit",
+                "meas_cfg": "0x%02X" % self.env["meas_cfg"],
+                "auto_reinit_count": self.env["auto_reinit_count"],
+            })
+            results["baro_auto_reinit"] = True
 
         if "pressure_hpa" in payload:
             p = float(payload["pressure_hpa"])
             if not math.isfinite(p) or p == 0.0 or not (BARO_PRESSURE_MIN_HPA <= p <= BARO_PRESSURE_MAX_HPA):
                 self.env["baro_guard_hits"] += 1
+                self.env["auto_reinit_count"] += 1
+                self.env["meas_cfg"] = 0x07
                 self.event_log.append({
                     "ms": self.now_ms,
                     "kind": "dps368_invalid_hpa_rejected",
                     "pressure_hpa": payload["pressure_hpa"],
                     "kept_pressure_hpa": self.env["pressure_hpa"],
+                    "auto_reinit_count": self.env["auto_reinit_count"],
                 })
                 results["baro_guarded"] = True
+                results["baro_auto_reinit"] = True
             else:
                 self.env["pressure_hpa"] = round(p, 3)
                 self._update_baro_floor(p)
@@ -708,14 +751,41 @@ class CyberPetBoardTwin:
         if "rh_pct" in payload:
             self.env["rh_pct"] = round(max(0.0, min(100.0, float(payload["rh_pct"]))), 2)
 
-        for k in ("fix", "sats", "lat", "lon", "alt_m"):
+        gnss_touched = False
+        for k in ("fix", "sats", "lat", "lon", "alt_m", "nmea_lines", "gga_lines", "raw_uart_rx", "antenna_ok"):
             if k in payload:
-                if k == "fix":
-                    self.gnss["fix"] = bool(payload["fix"])
-                elif k == "sats":
-                    self.gnss["sats"] = max(0, int(payload["sats"]))
+                gnss_touched = True
+                if k in ("fix", "raw_uart_rx", "antenna_ok"):
+                    self.gnss[k] = bool(payload[k])
+                elif k in ("sats", "nmea_lines", "gga_lines"):
+                    self.gnss[k] = max(0, int(payload[k]))
                 else:
                     self.gnss[k] = float(payload[k])
+
+        if gnss_touched:
+            if "raw_uart_rx" in payload and not self.gnss["raw_uart_rx"]:
+                if "nmea_lines" not in payload:
+                    self.gnss["nmea_lines"] = 0
+                if "gga_lines" not in payload:
+                    self.gnss["gga_lines"] = 0
+                if "fix" not in payload:
+                    self.gnss["fix"] = False
+                if "sats" not in payload:
+                    self.gnss["sats"] = 0
+            elif "antenna_ok" in payload and not self.gnss["antenna_ok"]:
+                if "fix" not in payload:
+                    self.gnss["fix"] = False
+                if "sats" not in payload:
+                    self.gnss["sats"] = 0
+            elif any(k in payload for k in ("fix", "lat", "lon")):
+                if "raw_uart_rx" not in payload:
+                    self.gnss["raw_uart_rx"] = True
+                if "antenna_ok" not in payload:
+                    self.gnss["antenna_ok"] = bool(self.gnss["fix"]) or self.gnss["antenna_ok"]
+                if "nmea_lines" not in payload:
+                    self.gnss["nmea_lines"] += 1
+                if "gga_lines" not in payload and self.gnss["fix"]:
+                    self.gnss["gga_lines"] += 1
 
         if "wifi_profiles" in payload and isinstance(payload["wifi_profiles"], list):
             self.wifi["profiles"] = sorted(
@@ -1435,6 +1505,59 @@ class CyberPetBoardTwin:
             {"frames": [f0, f1], "boxes": [b0, b1], "contact_sheet_bytes": sheet_buf.getvalue()},
             prompt_text=prompt_text,
         )
+
+    def summary(self):
+        """面向 AI / 上层调试器的低 token 精炼硬件摘要。"""
+        return {
+            "session_id": self.session_id,
+            "now_ms": self.now_ms,
+            "ai_perm_mode": self.ai_perm_mode,
+            "ai_perm_mode_name": AI_PERM_NAMES.get(self.ai_perm_mode, "UNKNOWN"),
+            "display": {
+                "brightness": self.display["brightness"],
+                "backlight_pct": self.display["backlight_pct"],
+                "panel_on": bool(self.pmic["rails"].get("PANEL_EN", False)),
+                "power_state": self.pmic["power_state"],
+                "dcdc1_mv": self.pmic["dcdc1_mv"],
+            },
+            "sensors": {
+                "temp_c": self.env["temp_c"],
+                "rh_pct": self.env["rh_pct"],
+                "pressure_hpa": self.env["pressure_hpa"],
+                "floor_est": self.env["floor_est"],
+                "floor_height_m": self.env["floor_height_m"],
+                "meas_cfg": self.env["meas_cfg"],
+                "auto_reinit_count": self.env["auto_reinit_count"],
+                "baro_guard_hits": self.env["baro_guard_hits"],
+                "imu_hz": self.imu["sample_hz"],
+                "shaking": self.imu["shaking"],
+                "fix": self.gnss["fix"],
+                "sats": self.gnss["sats"],
+                "nmea_lines": self.gnss["nmea_lines"],
+                "gga_lines": self.gnss["gga_lines"],
+                "raw_uart_rx": self.gnss["raw_uart_rx"],
+                "antenna_ok": self.gnss["antenna_ok"],
+                "place_label": self.place_label,
+            },
+            "peripherals": {
+                "motor_events": len(self.motor["events"]),
+                "led_events": len(self.led["events"]),
+                "tap_count": self.touch["tap_count"],
+                "swipe_count": self.touch["swipe_count"],
+                "wifi_connected": self.wifi["connected"],
+                "wifi_ssid": self.wifi["active_ssid"],
+                "a2dp_state": self.audio["a2dp_state"],
+                "audio_playing": self.audio["playing"],
+                "has_speaker": self.audio["has_speaker"],
+            },
+            "skill": {
+                "loaded": self.skill is not None,
+                "running": self.skill_running,
+                "name": self.skill.get("name", "") if self.skill else "",
+            },
+            "security_violations_count": len(self.security_violations),
+            "tool_calls_count": len(self.tool_call_log),
+        }
 
     def inspect(self):
         crit = self.visual_critique() if self.skill is not None and self.pmic["power_state"] != "L4_OFF" else None

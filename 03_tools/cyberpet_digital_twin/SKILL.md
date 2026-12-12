@@ -14,7 +14,7 @@ description: CyberPet v1 revA3 全板软硬件数字孪生闭环调试 Skill：�
 | 组件 | 路径 | 说明 |
 |---|---|---|
 | 整板仿真内核 | `03_tools/cyberpet_digital_twin/board_twin.py` | 仿真 TG28 PMIC、QMI8658A IMU、DPS368 气压计、SHT40、ATGM336H GNSS+示例校园 16 顶点围栏、CST820 触摸、DLDO1 马达、WS2812、Wi-Fi prio 0..3、A2DP 与 3 档 AI 权限引擎 |
-| HTTP REST API | `03_tools/cyberpet_digital_twin/twin_api.py` | 标准库零依赖 REST 服务（`POST /v1/twin/session`、`/sensors`、`/input`、`/load_skill`、`/tool`、`/step`、`GET /frame.png`、`/inspect`） |
+| HTTP REST API | `03_tools/cyberpet_digital_twin/twin_api.py` | 标准库零依赖 REST 服务（`POST /v1/twin/session`、`/sensors`、`/input`、`/load_skill`、`/tool`、`/step`、`GET /frame.png`、`/summary`、`/inspect`） |
 | CLI 入口 | `03_tools/cyberpet_digital_twin/twin_cli.py` | 一键加载技能、注入刺激并导出 PNG/JSON |
 | 1:1 渲染自检引擎 | `03_tools/loc_relay_server/ai_twin_sim.py` | 复用的 `#080B12` `R=112` 遮罩渲染与几何/像素自检器 |
 | 云端工厂闭环 | `03_tools/loc_relay_server/ai_factory_v2.py` | 单队列串行 + SQLite 5 次/小时限流 + `BoardTwin` 整板激励闭环 + 原生 `s3_dsl_json` 编译产物导出 |
@@ -44,10 +44,10 @@ description: CyberPet v1 revA3 全板软硬件数字孪生闭环调试 Skill：�
 3. **`bbox_check` & `hardware_stimulate` · 真实包围盒核验与物理刺激注入**
    - 摇晃：`POST /v1/twin/{id}/input` `{"type": "shake"}`（验证 `imu.shaking == true` 1.2s 锁存、马达 `motor.events` 记录、状态变更）
    - 触摸：`POST /v1/twin/{id}/input` `{"type": "tap", "x": 205, "y": 348}` 或 `{"type": "swipe", "direction": "left"}`
-   - 气压楼层：`POST /v1/twin/{id}/sensors` `{"calibrate_floor": 1}` 后再注入目标层气压 `{"pressure_hpa": ...}`
-   - 校园 GPS：`POST /v1/twin/{id}/sensors` `{"fix": true, "lat": 30.00090, "lon": 120.00192}`（示例校园教学楼A坐标）
+   - 气压楼层：`POST /v1/twin/{id}/sensors` `{"calibrate_floor": 1, "floor_height_m": 3.8}`（住宅可设 `3.0`）后再注入目标层气压 `{"pressure_hpa": ...}`；支持检查 `meas_cfg` 与 `auto_reinit_count` 自愈计数
+   - 校园 GPS：`POST /v1/twin/{id}/sensors` `{"fix": true, "lat": 30.00090, "lon": 120.00192}`（示例校园教学楼A坐标）；附带 `nmea_lines`、`gga_lines`、`raw_uart_rx`、`antenna_ok` 诊断字段
    - 推进时钟：`POST /v1/twin/{id}/step` `{"dt_ms": 1300}`（验证 `shaking` 1.2s 自动解除与 `on_tick`）
-   - 抓取 PNG 与体检：`GET /v1/twin/{id}/frame.png` + `GET /v1/twin/{id}/inspect`：
+   - 抓取 PNG 与体检：`GET /v1/twin/{id}/frame.png` + `GET /v1/twin/{id}/summary`（低 token 精炼摘要）或 `GET /v1/twin/{id}/inspect`（全量体检）：
      - **视觉验收门**：`visual_critique.passed == true` 且 `visual_critique.score >= 85`（零 `corner_clip` / `overlap` / `card_overflow` / `title_truncation` / `low_contrast` / `no_visual_change`）
      - **硬件安全门**：`security_violations` 为空、`pmic.dcdc1_mv <= 3400`、`pmic.bus_release_safe == true`
 

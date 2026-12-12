@@ -11,7 +11,7 @@ CyberPet AI Factory V2 云端 1:1 孪生仿真器 + 多模态视觉自调优闭�
      - Frame 0: 初始态
      - Frame 1: 交互/传感器触发态（点击按钮 / 摇晃 / 计时推进）
      - Frame 2: 极值边界态（100% 满进度 / 最大数值宽度）
-  3. 确定性像素+几何视觉验收器 + 真 VLM 标准接口（配置 VLM_API_KEY + VLM_API_URL 时启用）：
+  3. 确定性像素+几何视觉验收器 + 真 VLM 标准接口（配置 VLM_API_KEY / CPET_VLM_API_KEY + VLM_API_URL 时启用）：
      - 自动检测越界/撞 R=112 圆角、字压字/元素重叠、低对比度、触发前后画面无变化；
      - 输出结构化视觉批注，驱动最多 2 轮自动迭代自修，并缓存历史最优合法版本。
 """
@@ -511,6 +511,7 @@ def _build_3_states(skill):
     # 尝试执行声明式事件动作 (on_tap / on_shake / on_key1 / on_tick)
     events = skill.get("events") or {}
     triggered = False
+    rand_max_map = {}
     for ev_key in ("on_tap", "on_shake", "on_key1", "on_tick"):
         ev_ops = events.get(ev_key)
         if not isinstance(ev_ops, list) or not ev_ops:
@@ -528,6 +529,18 @@ def _build_3_states(skill):
             elif act == "dec":
                 s1[var] = int(s1.get(var, 0)) - int(op.get("by", 1))
                 triggered = True
+            elif act == "rand":
+                mn = int(op.get("min", 1))
+                mx = int(op.get("max", 6))
+                if mx < mn:
+                    mn, mx = mx, mn
+                rand_max_map[var] = mx
+                cur = s1.get(var)
+                cand = (mn + mx + 1) // 2
+                if cur == cand and mx > mn:
+                    cand = mn if cur != mn else mx
+                s1[var] = cand
+                triggered = True
             elif act == "set":
                 s1[var] = op.get("val", "")
                 triggered = True
@@ -541,7 +554,9 @@ def _build_3_states(skill):
     s2 = copy.deepcopy(s1)
     for k, v in list(s2.items()):
         lk = k.lower()
-        if any(tok in lk for tok in ("pct", "progress", "val", "batt")):
+        if k in rand_max_map:
+            s2[k] = rand_max_map[k]
+        elif any(tok in lk for tok in ("pct", "progress", "val", "batt")):
             s2[k] = 100
         elif any(tok in lk for tok in ("sec", "min", "hour")):
             s2[k] = 59
@@ -593,6 +608,7 @@ def render_skill_frames(skill, out_dir=None):
             f.write(sheet_bytes)
 
     return {
+        "states": states,
         "frames": frames,
         "fg_layers": fg_layers,
         "boxes": all_boxes,
@@ -603,12 +619,52 @@ def render_skill_frames(skill, out_dir=None):
     }
 
 
+DEFAULT_DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+
+
+def _resolve_llm_config():
+    """按 LLM_API_KEY -> CPET_LLM_API_KEY -> DEEPSEEK_API_KEY 解析 LLM 配置，缺省 URL 自动回退 DeepSeek。"""
+    api_key = (
+        os.environ.get("LLM_API_KEY", "").strip()
+        or os.environ.get("CPET_LLM_API_KEY", "").strip()
+        or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    )
+    api_url = (
+        os.environ.get("LLM_API_URL", "").strip()
+        or os.environ.get("CPET_LLM_API_URL", "").strip()
+    )
+    if api_key and not api_url:
+        api_url = DEFAULT_DEEPSEEK_API_URL
+    model = (
+        os.environ.get("LLM_MODEL", "").strip()
+        or os.environ.get("CPET_LLM_MODEL", "").strip()
+        or "deepseek-chat"
+    )
+    return api_key, api_url, model
+
+
+def _resolve_vlm_config():
+    """按 VLM_API_KEY -> CPET_VLM_API_KEY 解析 VLM 视觉评审配置。"""
+    api_key = (
+        os.environ.get("VLM_API_KEY", "").strip()
+        or os.environ.get("CPET_VLM_API_KEY", "").strip()
+    )
+    api_url = (
+        os.environ.get("VLM_API_URL", "").strip()
+        or os.environ.get("CPET_VLM_API_URL", "").strip()
+    )
+    model = (
+        os.environ.get("VLM_MODEL", "").strip()
+        or os.environ.get("CPET_VLM_MODEL", "").strip()
+        or "qwen-vl-plus"
+    )
+    return api_key, api_url, model
+
+
 def _call_external_vlm(sheet_bytes, prompt_text):
-    api_key = os.environ.get("VLM_API_KEY", "").strip()
-    api_url = os.environ.get("VLM_API_URL", "").strip()
+    api_key, api_url, model = _resolve_vlm_config()
     if not api_key or not api_url:
         return None
-    model = os.environ.get("VLM_MODEL", "qwen-vl-plus").strip()
     b64 = base64.b64encode(sheet_bytes).decode("ascii")
     payload = {
         "model": model,
@@ -837,13 +893,15 @@ def critique_frames(render_res, prompt_text=""):
             score = min(score, 75)
 
     passed = (len(issues) == 0 and score >= 85)
+    vlm_used = bool(vlm_ext is not None)
     return {
         "passed": passed,
         "score": score,
         "diff_ratio_f0_f1": round(diff_ratio, 4),
         "issues": issues,
         "hints": hints,
-        "vlm_used": bool(vlm_ext is not None),
+        "vlm_used": vlm_used,
+        "vlm_mode": "remote_vlm" if vlm_used else "heuristic_bbox",
     }
 
 
@@ -894,11 +952,9 @@ def format_pixel_repair_feedback(critique, twin_report=None):
 
 
 def _call_external_llm_repair(skill, critique, prompt_text, twin_report=None):
-    api_key = os.environ.get("LLM_API_KEY", "").strip()
-    api_url = os.environ.get("LLM_API_URL", "").strip()
+    api_key, api_url, model = _resolve_llm_config()
     if not api_key or not api_url:
         return None
-    model = os.environ.get("LLM_MODEL", "deepseek-chat").strip()
     feedback = format_pixel_repair_feedback(critique, twin_report=twin_report)
     user_msg = (
         "原始需求: %s\n\n当前候选 DSL:\n%s\n\n像素级质检与硬件回执:\n%s\n\n"
@@ -932,12 +988,10 @@ def _call_external_llm_repair(skill, critique, prompt_text, twin_report=None):
     return None
 
 
-def generate_initial_skill(prompt_text):
-    """内置默认 DSL 2.0 生成器（未配外网 LLM 时也可直接生成结构化微技能）；若配 LLM_API_KEY 则调真 LLM。"""
-    api_key = os.environ.get("LLM_API_KEY", "").strip()
-    api_url = os.environ.get("LLM_API_URL", "").strip()
+def _generate_initial_skill_impl(prompt_text):
+    """内置默认 DSL 2.0 生成器；按 LLM_API_KEY->CPET_LLM_API_KEY->DEEPSEEK_API_KEY 调真 LLM，返回 (skill, used_remote_llm)。"""
+    api_key, api_url, model = _resolve_llm_config()
     if api_key and api_url:
-        model = os.environ.get("LLM_MODEL", "deepseek-chat").strip()
         req = urllib.request.Request(
             api_url,
             data=json.dumps({
@@ -960,10 +1014,21 @@ def generate_initial_skill(prompt_text):
             if s != -1 and e > s:
                 obj = json.loads(raw_txt[s : e + 1])
                 if isinstance(obj, dict) and isinstance(obj.get("elements"), list):
-                    return obj
+                    return obj, True
         except Exception:
             pass
 
+    skill = _build_fallback_skill(prompt_text)
+    return skill, False
+
+
+def generate_initial_skill(prompt_text):
+    """内置默认 DSL 2.0 生成器（兼容返回 skill dict；按 LLM_API_KEY->CPET_LLM_API_KEY->DEEPSEEK_API_KEY 调真 LLM）。"""
+    skill, _ = _generate_initial_skill_impl(prompt_text)
+    return skill
+
+
+def _build_fallback_skill(prompt_text):
     p = str(prompt_text or "微技能").strip()
     lp = p.lower()
     is_shake = any(k in lp for k in ("摇", "晃", "骰", "抽签", "shake", "dice"))
@@ -1253,10 +1318,13 @@ def apply_deterministic_repairs(skill, critique, prompt_text=""):
 def run_twin_sim_loop(prompt_text, out_dir=None, generator_fn=None, max_rounds=2, progress_cb=None):
     """
     执行完整“云端 1:1 孪生渲染 -> 真实包围盒+VLM视觉批判 -> 最多 2 轮自修”闭环。
-    返回 dict(ok, skill_bundle, bundle_bytes, round_count, score, passed, issues, sheet_path, frame_paths, history)。
+    返回 dict(ok, skill_bundle, bundle_bytes, rounds, score, passed, issues, llm_mode, vlm_mode, sheet_path, frame_paths, history)。
     """
-    gen_fn = generator_fn or generate_initial_skill
-    candidate = gen_fn(prompt_text)
+    if generator_fn is not None:
+        candidate = generator_fn(prompt_text)
+        used_remote_llm = False
+    else:
+        candidate, used_remote_llm = _generate_initial_skill_impl(prompt_text)
 
     best_bundle = copy.deepcopy(candidate)
     best_score = -1
@@ -1280,6 +1348,7 @@ def run_twin_sim_loop(prompt_text, out_dir=None, generator_fn=None, max_rounds=2
             "passed": crit["passed"],
             "issues": crit["issues"],
             "hints": crit["hints"],
+            "vlm_mode": crit.get("vlm_mode", "heuristic_bbox"),
             "sheet_path": r_res["sheet_path"],
         })
 
@@ -1293,7 +1362,11 @@ def run_twin_sim_loop(prompt_text, out_dir=None, generator_fn=None, max_rounds=2
             break
 
         repaired = _call_external_llm_repair(candidate, crit, prompt_text)
-        candidate = repaired if repaired is not None else apply_deterministic_repairs(candidate, crit, prompt_text=prompt_text)
+        if repaired is not None:
+            used_remote_llm = True
+            candidate = repaired
+        else:
+            candidate = apply_deterministic_repairs(candidate, crit, prompt_text=prompt_text)
 
     raw_bytes = json.dumps(best_bundle, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(raw_bytes) > MAX_SKILL_BUNDLE_BYTES:
@@ -1309,6 +1382,8 @@ def run_twin_sim_loop(prompt_text, out_dir=None, generator_fn=None, max_rounds=2
         "score": best_critique["score"] if best_critique else 0,
         "passed": bool(best_critique and best_critique["passed"]),
         "issues": best_critique["issues"] if best_critique else [],
+        "llm_mode": "remote_llm" if used_remote_llm else "local_fallback",
+        "vlm_mode": best_critique.get("vlm_mode", "heuristic_bbox") if best_critique else "heuristic_bbox",
         "sheet_path": best_render["sheet_path"] if best_render else "",
         "frame_paths": best_render["frame_paths"] if best_render else [],
         "history": history,
