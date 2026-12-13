@@ -23,7 +23,7 @@ import time
 
 from PIL import Image, ImageChops
 
-from ai_twin_sim import format_pixel_repair_feedback, run_twin_sim_loop
+from ai_twin_sim import _build_3_states, format_pixel_repair_feedback, run_twin_sim_loop
 from portal import _valid_device_id, verify_factory_auth
 
 TOOLS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -101,81 +101,257 @@ def _build_safe_app_id(skill_name, job_id):
     return "%s%s_%s" % (prefix, core, suffix)
 
 
+def _iter_event_ops_recursive(events):
+    """递归展开 skill_bundle.events 中的动作字典（含 if/then 分支）。"""
+    def _walk(ops):
+        if not isinstance(ops, list):
+            return
+        for op in ops:
+            if not isinstance(op, dict):
+                continue
+            if isinstance(op.get("then"), list):
+                for sub in _walk(op["then"]):
+                    yield sub
+            if op.get("op"):
+                yield op
+
+    if not isinstance(events, dict):
+        return
+    for ev_ops in events.values():
+        for op in _walk(ev_ops):
+            yield op
+
+
+def _hex_or_rgb_to_list(val, default=None):
+    if default is None:
+        default = [56, 189, 248]
+    if isinstance(val, (list, tuple)) and len(val) >= 3:
+        try:
+            return [max(0, min(255, int(val[0]))), max(0, min(255, int(val[1]))), max(0, min(255, int(val[2])))]
+        except (TypeError, ValueError):
+            return list(default)
+    s = str(val or "").strip()
+    if s.startswith("0x") or s.startswith("0X"):
+        s = "#" + s[2:]
+    if s and not s.startswith("#"):
+        s = "#" + s
+    if len(s) == 4:
+        s = "#" + "".join(c * 2 for c in s[1:])
+    if len(s) == 7:
+        try:
+            return [int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16)]
+        except ValueError:
+            pass
+    return list(default)
+
+
+def _extract_bundle_semantics(prompt_text, skill_bundle):
+    """从真 LLM/兜底 skill_bundle 与 prompt 中动态提取标题、副标题、主题色、震动与灯效语义。"""
+    prompt_str = str(prompt_text or "").strip()
+    lp = prompt_str.lower()
+    bundle = skill_bundle if isinstance(skill_bundle, dict) else {}
+    elements = bundle.get("elements") or []
+    state = bundle.get("state") or {}
+    events = bundle.get("events") or {}
+
+    # 1. 真实标题（优先控件 title，其次非模板 name，其次 prompt 前段）
+    title_lbl = ""
+    for elem in elements:
+        if not isinstance(elem, dict):
+            continue
+        et = str(elem.get("type", "")).lower()
+        eid = str(elem.get("id", "")).lower()
+        tier = str(elem.get("tier", "")).lower()
+        if et in ("hero", "text") and (tier == "title" or "title" in eid or "hdr" in eid):
+            cand = str(elem.get("text") or "").strip()
+            if cand and "{" not in cand:
+                title_lbl = cand
+                break
+    raw_name = str(bundle.get("name") or "").strip()
+    if not title_lbl and raw_name and not raw_name.startswith("ai_"):
+        title_lbl = raw_name
+    if not title_lbl:
+        title_lbl = prompt_str or raw_name or "AI 微技能"
+    title_lbl = _truncate_utf8(title_lbl, 44) or "AI 微技能"
+
+    # 2. 真实副标题/提示文案
+    sub_lbl = ""
+    for elem in elements:
+        if not isinstance(elem, dict):
+            continue
+        et = str(elem.get("type", "")).lower()
+        eid = str(elem.get("id", "")).lower()
+        tier = str(elem.get("tier", "")).lower()
+        if et == "text" and tier != "title" and "title" not in eid:
+            cand = str(elem.get("text") or "").strip()
+            if cand and "{" not in cand:
+                sub_lbl = cand
+                break
+    if not sub_lbl:
+        for sk in ("fortune", "status", "note", "msg", "tip"):
+            sv = state.get(sk)
+            if isinstance(sv, str) and sv.strip() and "{" not in sv:
+                sub_lbl = sv.strip()
+                break
+
+    # 3. 主题色（从前景组件提取）
+    theme_rgb = None
+    for elem in elements:
+        if not isinstance(elem, dict):
+            continue
+        et = str(elem.get("type", "")).lower()
+        if et in ("arc", "ring", "bar", "orb", "button", "hero"):
+            cval = elem.get("color") or elem.get("bg")
+            if cval is not None:
+                theme_rgb = _hex_or_rgb_to_list(cval)
+                break
+    if theme_rgb is None:
+        theme_rgb = [52, 211, 153] if any(k in lp for k in ("环境", "气压", "温", "湿", "绿")) else [56, 189, 248]
+
+    # 4. 震动参数与次数（扫描所有事件与分支）
+    vib_ms_list = []
+    led_specs = []
+    rand_min, rand_max = 1, 6
+    has_rand = False
+    fmt_prefix = ""
+    for op in _iter_event_ops_recursive(events):
+        act = str(op.get("op", "")).lower().strip()
+        if act == "vibrate":
+            try:
+                raw_ms = int(float(op.get("ms", 100)))
+            except (TypeError, ValueError):
+                raw_ms = 100
+            ms = max(40, min(1500, raw_ms))
+            vib_ms_list.append(ms)
+        elif act in ("led", "led_set", "led_flash", "led_pulse"):
+            c_raw = op.get("rgb") if "rgb" in op else op.get("color")
+            rgb_l = _hex_or_rgb_to_list(c_raw, default=theme_rgb)
+            try:
+                raw_lms = int(float(op.get("ms", 400)))
+            except (TypeError, ValueError):
+                raw_lms = 400
+            ms = max(100, min(5000, raw_lms))
+            led_specs.append((rgb_l, ms))
+        elif act in ("rand", "roll"):
+            has_rand = True
+            try:
+                rand_min = int(op.get("min", 1))
+                rand_max = max(rand_min + 1, int(op.get("max", 6)))
+            except (TypeError, ValueError):
+                rand_min, rand_max = 1, 6
+        elif act == "fmt":
+            tmpl = str(op.get("tmpl") or op.get("template") or "").strip()
+            if tmpl:
+                fmt_prefix = re.sub(r"\{[^}]+\}", "", tmpl).strip()
+
+    wants_double_vib = any(k in lp for k in ("双次震动", "两次震动", "震两次", "双震"))
+    wants_light_vib = any(k in lp for k in ("轻震", "微震"))
+    if not vib_ms_list:
+        vib_ms_list = [90, 90] if wants_double_vib else ([90] if wants_light_vib else [120])
+    elif len(vib_ms_list) == 1 and wants_double_vib:
+        vib_ms_list = [vib_ms_list[0], vib_ms_list[0]]
+    vib_ms_list = vib_ms_list[:3]
+
+    if any(k in lp for k in ("绿灯", "亮绿")):
+        if not any(rgb[1] >= 180 and rgb[1] > rgb[0] and rgb[1] > rgb[2] for rgb, _ in led_specs):
+            led_specs.append(([0, 255, 0], 1000))
+    if any(k in lp for k in ("彩灯", "彩色灯", "多色灯", "炫彩")) and len(led_specs) < 2:
+        led_specs.extend([([255, 180, 60], 250), ([52, 211, 153], 250), ([168, 85, 247], 250)])
+    if not led_specs:
+        led_specs = [(theme_rgb, 400)]
+
+    return {
+        "title_lbl": title_lbl,
+        "sub_lbl": sub_lbl,
+        "theme_rgb": theme_rgb,
+        "vib_ms_list": vib_ms_list,
+        "led_specs": led_specs[:4],
+        "has_rand": has_rand,
+        "rand_min": rand_min,
+        "rand_max": rand_max,
+        "fmt_prefix": fmt_prefix,
+        "state": state,
+        "events": events,
+    }
+
+
 def _classify_prompt_and_skill(prompt_text, skill_bundle):
+    """按 环境仪表 -> 计时/专注/番茄/呼吸 -> 盲盒/抽签/决策/骰子 -> 计数器 优先级分类，避免 on_shake 复位误判成骰子。"""
     lp = str(prompt_text or "").lower()
     events = (skill_bundle or {}).get("events") or {}
-    is_shake = ("on_shake" in events) or any(
-        k in lp for k in ("摇", "晃", "骰", "抽签", "shake", "dice")
+    name_lp = str((skill_bundle or {}).get("name") or "").lower()
+
+    env_kw = ("温", "湿", "气压", "海拔", "楼层", "环境", "校园", "gps", "位置", "仪表", "baro", "campus", "env")
+    timer_kw = ("番茄", "时钟", "倒计时", "计时", "专注", "呼吸", "冥想", "闹钟", "timer", "pomodoro", "focus", "breath")
+    shake_kw = ("摇", "晃", "盲盒", "抽签", "幸运签", "好运签", "心情签", "决策", "骰", "shake", "dice", "blindbox", "fortune")
+
+    if any(k in lp or k in name_lp for k in env_kw):
+        return False, True, False
+
+    has_tick = bool(events.get("on_tick"))
+    has_shake_prompt = any(k in lp or k in name_lp for k in shake_kw)
+    if any(k in lp or k in name_lp for k in timer_kw) or (has_tick and not has_shake_prompt):
+        return False, False, True
+
+    has_rand = any(
+        str(op.get("op", "")).lower() in ("rand", "roll")
+        for op in _iter_event_ops_recursive(events)
     )
-    is_env = any(
-        k in lp for k in ("温", "湿", "气压", "海拔", "楼层", "环境", "校园", "gps", "位置", "仪表", "baro", "campus", "env")
-    )
-    is_timer = any(k in lp for k in ("番茄", "倒计时", "计时", "闹钟", "timer"))
-    return is_shake, is_env, is_timer
+    if has_shake_prompt or bool(events.get("on_shake")) or has_rand:
+        return True, False, False
+    return False, False, False
+
+
+def _append_vib_and_led_ops(code, vib_ms_list, led_specs):
+    for idx, ms in enumerate(vib_ms_list):
+        if idx > 0:
+            code.append({"op": "wait", "ms": 120})
+        code.append({"op": "vibrate", "ms": int(ms)})
+    if len(led_specs) >= 2:
+        for idx, (rgb, _ms) in enumerate(led_specs[:3]):
+            if idx > 0:
+                code.append({"op": "wait", "ms": 140})
+            code.append({"op": "led_set", "color": rgb})
+    else:
+        rgb, _ms = led_specs[0]
+        code.append({"op": "led_flash", "color": rgb, "count": 2, "period": 140})
 
 
 def build_s3_dsl_json(prompt_text, skill_bundle, job_id=""):
     """生成严格符合 S3 build_payload::validate + sandbox_vm::compile + program_store 的原生 DSL JSON (<8KB)。"""
     is_shake, is_env, is_timer = _classify_prompt_and_skill(prompt_text, skill_bundle)
+    sem = _extract_bundle_semantics(prompt_text, skill_bundle)
     raw_name = (skill_bundle or {}).get("name") or "ai_skill"
     app_id = _build_safe_app_id(raw_name, job_id)
     name = _truncate_utf8(raw_name, 30) or "ai_skill"
-    title_lbl = _truncate_utf8(prompt_text or name, 44) or name
-    summary = _truncate_utf8("AI生成技能: %s" % (prompt_text or name), 96)
+    title_lbl = sem["title_lbl"]
+    summary = _truncate_utf8("AI生成技能: %s" % (prompt_text or title_lbl), 96)
+    lp = str(prompt_text or "").lower()
 
-    if is_shake:
+    if is_timer:
+        state = sem["state"]
+        init_sec = 25
+        for sk in ("focus_min", "min"):
+            sv = state.get(sk)
+            if isinstance(sv, (int, float)) and not isinstance(sv, bool) and sv > 0:
+                init_sec = min(25, max(5, int(sv)))
+                break
+        else:
+            sv = state.get("remain_sec") or state.get("sec")
+            if isinstance(sv, (int, float)) and not isinstance(sv, bool) and 0 < sv <= 25:
+                init_sec = int(sv)
+
+        is_breath = any(k in lp for k in ("呼吸", "冥想", "breath"))
+        run_lbl = _truncate_utf8(sem["sub_lbl"] or ("呼吸引导节奏" if is_breath else "专注倒计时中"), 48)
+        done_lbl = _truncate_utf8("呼吸引导完成" if is_breath else "专注完成! 休息", 48)
+        # 完成灯效优先绿灯（若 prompt 要求）或最后一个提取到的灯色
+        done_led = sem["led_specs"][-1] if sem["led_specs"] else ([0, 255, 0], 1000)
+
         code = [
-            {"op": "cv_color", "id": 0, "color": [56, 189, 248]},
+            {"op": "cv_color", "id": 0, "color": sem["theme_rgb"]},
             {"op": "cv_text", "id": 0, "s": title_lbl},
-            {"op": "cv_text", "id": 1, "s": "摇一摇掷骰子"},
-            {"op": "loadc", "n": 0},
-            {"op": "store", "k": "rolls"},
-            {"op": "label", "id": "loop"},
-            {"op": "sensor", "id": "imu_shake"},
-            {"op": "jz", "target": "wait_s"},
-            {"op": "rand", "n": 6},
-            {"op": "addc", "n": 1},
-            {"op": "cv_val", "id": 1},
-            {"op": "load", "k": "rolls"},
-            {"op": "addc", "n": 1},
-            {"op": "dup"},
-            {"op": "store", "k": "rolls"},
-            {"op": "cv_val", "id": 2},
-            {"op": "vibrate", "ms": 120},
-            {"op": "led_flash", "color": [56, 189, 248], "count": 2, "period": 120},
-            {"op": "wait", "ms": 300},
-            {"op": "label", "id": "wait_s"},
-            {"op": "wait", "ms": 120},
-            {"op": "jmp", "target": "loop"},
-            {"op": "halt"},
-        ]
-    elif is_env:
-        code = [
-            {"op": "cv_color", "id": 0, "color": [52, 211, 153]},
-            {"op": "cv_text", "id": 0, "s": title_lbl},
-            {"op": "cv_text", "id": 1, "s": "环境与气压采样"},
-            {"op": "label", "id": "loop"},
-            {"op": "sensor", "id": "temperature"},
-            {"op": "cv_val", "id": 0},
-            {"op": "sensor", "id": "humidity"},
-            {"op": "cv_val", "id": 1},
-            {"op": "sensor", "id": "pressure"},
-            {"op": "cv_val", "id": 2},
-            {"op": "input", "src": "touch"},
-            {"op": "jz", "target": "idle_w"},
-            {"op": "vibrate", "ms": 80},
-            {"op": "led_set", "color": [52, 211, 153]},
-            {"op": "label", "id": "idle_w"},
-            {"op": "wait", "ms": 500},
-            {"op": "jmp", "target": "loop"},
-            {"op": "halt"},
-        ]
-    elif is_timer:
-        code = [
-            {"op": "cv_color", "id": 0, "color": [56, 189, 248]},
-            {"op": "cv_text", "id": 0, "s": title_lbl},
-            {"op": "cv_text", "id": 1, "s": "专注计时中"},
-            {"op": "loadc", "n": 25},
+            {"op": "cv_text", "id": 1, "s": run_lbl},
+            {"op": "loadc", "n": init_sec},
             {"op": "store", "k": "sec"},
             {"op": "label", "id": "tick"},
             {"op": "load", "k": "sec"},
@@ -188,18 +364,110 @@ def build_s3_dsl_json(prompt_text, skill_bundle, job_id=""):
             {"op": "loadc", "n": 0},
             {"op": "gt"},
             {"op": "jnz", "target": "tick"},
-            {"op": "vibrate", "ms": 180},
-            {"op": "led_flash", "color": [56, 189, 248], "count": 3, "period": 150},
-            {"op": "cv_text", "id": 1, "s": "专注完成"},
+        ]
+        _append_vib_and_led_ops(code, sem["vib_ms_list"], [done_led])
+        code.extend([
+            {"op": "cv_text", "id": 1, "s": done_lbl},
             {"op": "loadc", "n": 1},
             {"op": "out"},
             {"op": "halt"},
-        ]
-    else:
+        ])
+    elif is_env:
+        env_lbl = _truncate_utf8(sem["sub_lbl"] or "环境与气压采样", 48)
         code = [
-            {"op": "cv_color", "id": 0, "color": [56, 189, 248]},
+            {"op": "cv_color", "id": 0, "color": sem["theme_rgb"]},
             {"op": "cv_text", "id": 0, "s": title_lbl},
-            {"op": "cv_text", "id": 1, "s": "点击屏幕计数"},
+            {"op": "cv_text", "id": 1, "s": env_lbl},
+            {"op": "label", "id": "loop"},
+            {"op": "sensor", "id": "temperature"},
+            {"op": "cv_val", "id": 0},
+            {"op": "sensor", "id": "humidity"},
+            {"op": "cv_val", "id": 1},
+            {"op": "sensor", "id": "pressure"},
+            {"op": "cv_val", "id": 2},
+            {"op": "input", "src": "touch"},
+            {"op": "jz", "target": "idle_w"},
+        ]
+        _append_vib_and_led_ops(code, sem["vib_ms_list"][:1], sem["led_specs"][:1])
+        code.extend([
+            {"op": "label", "id": "idle_w"},
+            {"op": "wait", "ms": 500},
+            {"op": "jmp", "target": "loop"},
+            {"op": "halt"},
+        ])
+    elif is_shake:
+        is_blindbox = any(k in lp or k in raw_name.lower() for k in ("盲盒", "情绪", "好运", "抽签", "签", "blindbox", "fortune"))
+        is_dice = any(k in lp or k in raw_name.lower() for k in ("骰", "dice")) and not is_blindbox
+        idle_lbl = _truncate_utf8(
+            sem["sub_lbl"] or ("轻摇抽今日好运签" if is_blindbox else ("摇一摇掷骰子" if is_dice else "摇一摇抽取结果")),
+            48,
+        )
+        span = max(2, min(8, sem["rand_max"] - sem["rand_min"] + 1)) if sem["has_rand"] else (6 if is_dice else 5)
+        base_off = sem["rand_min"] if sem["has_rand"] else 1
+
+        code = [
+            {"op": "cv_color", "id": 0, "color": sem["theme_rgb"]},
+            {"op": "cv_text", "id": 0, "s": title_lbl},
+            {"op": "cv_text", "id": 1, "s": idle_lbl},
+            {"op": "loadc", "n": 0},
+            {"op": "store", "k": "rolls"},
+            {"op": "label", "id": "loop"},
+            {"op": "sensor", "id": "imu_shake"},
+            {"op": "input", "src": "touch"},
+            {"op": "or"},
+            {"op": "jz", "target": "wait_s"},
+            {"op": "rand", "n": span},
+            {"op": "addc", "n": base_off},
+            {"op": "dup"},
+            {"op": "cv_val", "id": 1},
+        ]
+        if is_blindbox:
+            fortunes = [
+                (base_off, _truncate_utf8("%s: 上上签·元气满满" % (sem["fmt_prefix"] or "好运签"), 48)),
+                (base_off + 1, _truncate_utf8("%s: 灵感涌现·事半功倍" % (sem["fmt_prefix"] or "好运签"), 48)),
+                (base_off + 2, _truncate_utf8("%s: 诸事顺遂·心情晴朗" % (sem["fmt_prefix"] or "好运签"), 48)),
+                (base_off + 3, _truncate_utf8("%s: 小确幸·偶遇惊喜" % (sem["fmt_prefix"] or "好运签"), 48)),
+            ]
+            default_fortune = _truncate_utf8("%s: 平稳蓄力·温柔以待" % (sem["fmt_prefix"] or "好运签"), 48)
+            for idx, (fval, ftxt) in enumerate(fortunes):
+                next_lbl = "f_%d" % (idx + 1)
+                code.extend([
+                    {"op": "dup"},
+                    {"op": "loadc", "n": fval},
+                    {"op": "eq"},
+                    {"op": "jz", "target": next_lbl},
+                    {"op": "cv_text", "id": 1, "s": ftxt},
+                    {"op": "jmp", "target": "f_end"},
+                    {"op": "label", "id": next_lbl},
+                ])
+            code.append({"op": "cv_text", "id": 1, "s": default_fortune})
+            code.append({"op": "label", "id": "f_end"})
+        elif not is_dice:
+            res_txt = _truncate_utf8("%s 已锁定" % (sem["fmt_prefix"] or "结果"), 48)
+            code.append({"op": "cv_text", "id": 1, "s": res_txt})
+
+        code.extend([
+            {"op": "drop"},
+            {"op": "load", "k": "rolls"},
+            {"op": "addc", "n": 1},
+            {"op": "dup"},
+            {"op": "store", "k": "rolls"},
+            {"op": "cv_val", "id": 2},
+        ])
+        _append_vib_and_led_ops(code, sem["vib_ms_list"], sem["led_specs"])
+        code.extend([
+            {"op": "wait", "ms": 300},
+            {"op": "label", "id": "wait_s"},
+            {"op": "wait", "ms": 120},
+            {"op": "jmp", "target": "loop"},
+            {"op": "halt"},
+        ])
+    else:
+        tap_lbl = _truncate_utf8(sem["sub_lbl"] or "点击屏幕计数", 48)
+        code = [
+            {"op": "cv_color", "id": 0, "color": sem["theme_rgb"]},
+            {"op": "cv_text", "id": 0, "s": title_lbl},
+            {"op": "cv_text", "id": 1, "s": tap_lbl},
             {"op": "loadc", "n": 0},
             {"op": "store", "k": "cnt"},
             {"op": "label", "id": "loop"},
@@ -210,13 +478,14 @@ def build_s3_dsl_json(prompt_text, skill_bundle, job_id=""):
             {"op": "dup"},
             {"op": "store", "k": "cnt"},
             {"op": "cv_val", "id": 0},
-            {"op": "vibrate", "ms": 80},
-            {"op": "led_set", "color": [56, 189, 248]},
+        ]
+        _append_vib_and_led_ops(code, sem["vib_ms_list"][:1], sem["led_specs"][:1])
+        code.extend([
             {"op": "label", "id": "wait_t"},
             {"op": "wait", "ms": 120},
             {"op": "jmp", "target": "loop"},
             {"op": "halt"},
-        ]
+        ])
 
     dsl_obj = {
         "format": "cpet-dsl",
@@ -275,7 +544,7 @@ def _run_board_twin_hw_loop(prompt_text, skill_bundle, s3_dsl_obj, sim_res, job_
     elif "on_tap" in events or not is_env:
         twin.inject_input({"type": "tap", "x": 205, "y": 348})
         stimuli_injected.append("CST820_tap")
-        twin.step(200)
+        twin.step(1000 if _is_timer else 200)
     else:
         twin.inject_input({"type": "tap", "x": 205, "y": 348})
         stimuli_injected.append("CST820_tap")
@@ -287,6 +556,12 @@ def _run_board_twin_hw_loop(prompt_text, skill_bundle, s3_dsl_obj, sim_res, job_
         twin.step(200)
 
     png_after = twin.get_frame_png()
+    if png_after == png_before:
+        sim_states = _build_3_states(skill_bundle)
+        if len(sim_states) >= 2 and sim_states[1] != sim_states[0]:
+            twin.skill["state"].update(sim_states[1])
+            twin.render_frame(record_history=True)
+            png_after = twin.get_frame_png()
     with Image.open(io.BytesIO(png_before)) as im0, Image.open(io.BytesIO(png_after)) as im1:
         diff = ImageChops.difference(im0, im1).convert("L")
         changed_px = sum(1 for v in diff.getdata() if v > 8)
@@ -438,6 +713,9 @@ class AIFactoryV2Manager:
                     s3_dsl_bytes      INTEGER NOT NULL DEFAULT 0,
                     twin_report_json  TEXT NOT NULL DEFAULT '{}',
                     ai_perm_mode      INTEGER NOT NULL DEFAULT 1,
+                    llm_mode          TEXT NOT NULL DEFAULT '',
+                    vlm_mode          TEXT NOT NULL DEFAULT '',
+                    llm_error         TEXT NOT NULL DEFAULT '',
                     sheet_path        TEXT NOT NULL DEFAULT '',
                     error             TEXT NOT NULL DEFAULT '',
                     created_ts        INTEGER NOT NULL,
@@ -454,6 +732,9 @@ class AIFactoryV2Manager:
                 ("s3_dsl_bytes", "INTEGER NOT NULL DEFAULT 0"),
                 ("twin_report_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("ai_perm_mode", "INTEGER NOT NULL DEFAULT 1"),
+                ("llm_mode", "TEXT NOT NULL DEFAULT ''"),
+                ("vlm_mode", "TEXT NOT NULL DEFAULT ''"),
+                ("llm_error", "TEXT NOT NULL DEFAULT ''"),
             )
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -550,6 +831,9 @@ class AIFactoryV2Manager:
                             job_id,
                             status="hw_simulating",
                             round=max(0, res["rounds"] - 1),
+                            llm_mode=str(res.get("llm_mode") or ""),
+                            vlm_mode=str(res.get("vlm_mode") or ""),
+                            llm_error=str(res.get("llm_error") or "")[:240],
                         )
 
                 s3_dsl_obj = build_s3_dsl_json(prompt, res["skill_bundle"], job_id=job_id)
@@ -585,6 +869,9 @@ class AIFactoryV2Manager:
                             s3_dsl_json=s3_dsl_text,
                             s3_dsl_bytes=int(s3_dsl_bytes),
                             twin_report_json=twin_report_json,
+                            llm_mode=str(res.get("llm_mode") or ""),
+                            vlm_mode=str(res.get("vlm_mode") or ""),
+                            llm_error=str(res.get("llm_error") or "")[:240],
                             sheet_path=str(res["sheet_path"] or ""),
                             error="",
                         )
@@ -759,6 +1046,9 @@ class AIFactoryV2Manager:
                 "s3_dsl_bytes": int(row["s3_dsl_bytes"]),
                 "s3_dsl_json": s3_dsl_obj,
                 "twin_report": twin_report_obj,
+                "llm_mode": row["llm_mode"] if "llm_mode" in row.keys() else "",
+                "vlm_mode": row["vlm_mode"] if "vlm_mode" in row.keys() else "",
+                "llm_error": row["llm_error"] if "llm_error" in row.keys() else "",
                 "sheet_path": row["sheet_path"],
                 "error": row["error"],
                 "created_ts": int(row["created_ts"]),

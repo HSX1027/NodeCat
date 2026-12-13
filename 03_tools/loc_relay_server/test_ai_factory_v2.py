@@ -466,6 +466,9 @@ def run_tests():
                     and res_j is not None
                     and res_j.get("status") == "done"
                     and res_j.get("passed") is True
+                    and res_j.get("llm_mode") in ("remote_llm", "local_fallback")
+                    and res_j.get("vlm_mode") in ("remote_vlm", "heuristic_bbox")
+                    and "llm_error" in res_j
                     and tr.get("hw_stimuli_passed") is True
                     and tr.get("security_violations") == 0
                     and tr.get("pixel_changed") is True
@@ -532,6 +535,140 @@ def run_tests():
             and sim_case_a.get("passed") is True
             and len(st_a) == 3 and len({d0, d1, d2}) == 3,
             "Case A 三帧主数值真实区分 (%s -> %s -> %s) 且显式回报 llm_mode/vlm_mode" % (d0, d1, d2),
+        )
+
+        # Part 5: 番茄钟(toggle running + on_tick + if/then + calc) 三帧推演 + 环内嵌套免误杀 + 分类与语义编译 + llm_error 透传
+        import ai_factory_v2
+        pomo_skill = {
+            "format": "cpet-dsl",
+            "version": 2,
+            "name": "番茄专注时钟",
+            "state": {"focus_min": 25, "remain_sec": 1500, "running": False, "progress": 0},
+            "events": {
+                "on_tap": [{"op": "toggle", "var": "running"}],
+                "on_shake": [{"op": "set", "var": "remain_sec", "value": 1500}],
+                "on_tick": [{
+                    "if": {"var": "running", "eq": True},
+                    "then": [
+                        {"op": "dec", "var": "remain_sec", "by": 1},
+                        {"op": "set", "var": "progress", "value": "calc(100 - remain_sec * 100 / (focus_min * 60))"},
+                        {"if": {"var": "remain_sec", "lte": 0}, "then": [{"op": "vibrate", "ms": 200}, {"op": "led", "rgb": [0, 255, 0], "ms": 1000}]},
+                    ],
+                }],
+            },
+            "elements": [
+                {"id": "c0", "type": "card", "x": 24, "y": 52, "w": 362, "h": 340, "bg": "#131A26", "border": "#24344D"},
+                {"id": "t0", "type": "hero", "tier": "title", "x": 44, "y": 62, "w": 322, "h": 32, "text": "番茄专注", "color": "#38BDF8"},
+                {"id": "a0", "type": "arc", "x": 105, "y": 108, "w": 200, "h": 200, "val_var": "progress", "color": "#38BDF8", "stroke_px": 14},
+                {"id": "o0", "type": "orb", "x": 160, "y": 163, "w": 90, "h": 90, "glow_var": "running", "color": "#34D399"},
+                {"id": "s0", "type": "text", "tier": "body", "x": 44, "y": 318, "w": 322, "h": 26, "text": "剩余 {remain_sec} 秒", "color": "#94A3B8"},
+                {"id": "b0", "type": "button", "x": 115, "y": 350, "w": 180, "h": 36, "label": "开始/暂停", "bg": "#38BDF8", "fg": "#052028"},
+            ],
+        }
+        pomo_render = ai_twin_sim.render_skill_frames(pomo_skill)
+        pomo_crit = ai_twin_sim.critique_frames(pomo_render, "做一个番茄专注时钟")
+        is_shk1, is_env1, is_tmr1 = ai_factory_v2._classify_prompt_and_skill("做一个番茄专注时钟，倒计时结束亮绿灯", pomo_skill)
+        pomo_dsl = ai_factory_v2.build_s3_dsl_json("做一个番茄专注时钟，倒计时结束轻震动并亮绿灯", pomo_skill, job_id="t_pomo")
+        pomo_dsl_txt = json.dumps(pomo_dsl, ensure_ascii=False)
+        check(
+            pomo_render["states"][1]["remain_sec"] < 1500
+            and pomo_render["states"][1]["progress"] > 0
+            and pomo_crit["passed"] is True and pomo_crit["score"] >= 85
+            and (is_tmr1 and not is_shk1 and not is_env1)
+            and "摇一摇掷骰子" not in pomo_dsl_txt
+            and "番茄专注" in pomo_dsl_txt
+            and "[0, 255, 0]" in pomo_dsl_txt,
+            "番茄钟 on_tick 推演 + 环内 orb 免误杀 (score=%s) + 防错分类 + 绿灯语义 DSL 通过" % pomo_crit["score"],
+        )
+
+        blindbox_skill = {
+            "format": "cpet-dsl",
+            "version": 2,
+            "name": "摇一摇情绪盲盒",
+            "state": {"luck": 0, "fortune": "轻摇抽签", "glow": 0.35},
+            "events": {
+                "on_shake": [
+                    {"op": "rand", "var": "luck", "min": 1, "max": 5},
+                    {"op": "vibrate", "ms": 90, "level": 2},
+                    {"op": "led", "rgb": [255, 180, 60], "ms": 120},
+                    {"op": "vibrate", "ms": 90, "level": 2},
+                    {"op": "led", "rgb": [120, 220, 255], "ms": 160},
+                    {"op": "fmt", "var": "fortune", "template": "好运签 {luck}"},
+                ],
+                "on_tick": [{"op": "set", "var": "glow", "value": 0.35}],
+            },
+            "elements": [
+                {"id": "c0", "type": "card", "x": 24, "y": 52, "w": 362, "h": 340},
+                {"id": "t0", "type": "hero", "tier": "title", "x": 44, "y": 62, "w": 322, "h": 32, "text": "情绪盲盒"},
+                {"id": "a0", "type": "arc", "x": 105, "y": 110, "w": 180, "h": 180, "val_var": "luck", "color": "#FB7185"},
+                {"id": "o0", "type": "orb", "x": 155, "y": 160, "w": 80, "h": 80, "glow_var": "glow", "color": "#FBBF24"},
+                {"id": "f0", "type": "text", "tier": "body", "x": 44, "y": 300, "w": 322, "h": 28, "text_var": "fortune"},
+                {"id": "b0", "type": "button", "x": 115, "y": 338, "w": 180, "h": 40, "label": "再摇一次"},
+            ],
+        }
+        is_shk2, is_env2, is_tmr2 = ai_factory_v2._classify_prompt_and_skill("做一个摇一摇情绪盲盒，摇晃后随机抽今日好运签，伴随双次震动和彩色灯效", blindbox_skill)
+        box_dsl = ai_factory_v2.build_s3_dsl_json("做一个摇一摇情绪盲盒，摇晃后随机抽今日好运签，伴随双次震动和彩色灯效", blindbox_skill, job_id="t_box")
+        vib_ops = [op for op in box_dsl["code"] if op.get("op") == "vibrate"]
+        led_ops = [op for op in box_dsl["code"] if op.get("op") in ("led_set", "led_flash")]
+        box_txt = json.dumps(box_dsl, ensure_ascii=False)
+        check(
+            (is_shk2 and not is_tmr2 and not is_env2)
+            and "摇一摇掷骰子" not in box_txt
+            and "好运签" in box_txt
+            and len(vib_ops) == 2 and len(led_ops) >= 2,
+            "情绪盲盒防误判 + 双次震动(%d) + 多色灯效(%d) + 好运签语义 DSL 通过" % (len(vib_ops), len(led_ops)),
+        )
+
+        # 验证字符串条件表达式("running && remain_sec > 0") + 裸算式 + 空字符串 val_var 防崩溃
+        ds_pomo_style = {
+            "format": "cpet-dsl",
+            "version": 2,
+            "name": "番茄专注",
+            "state": {"focus_min": 25, "remain_sec": 1500, "running": False, "progress": 0, "status_text": "待开始", "empty_val": ""},
+            "events": {
+                "on_tap": [
+                    {"op": "toggle", "var": "running"},
+                    {"op": "if", "cond": "running", "then": [{"op": "set", "var": "status_text", "value": "专注中"}], "else": [{"op": "set", "var": "status_text", "value": "已暂停"}]},
+                ],
+                "on_tick": [
+                    {"op": "if", "cond": "running && remain_sec > 0", "then": [
+                        {"op": "dec", "var": "remain_sec", "value": 1},
+                        {"op": "set", "var": "progress", "value": "100 - (remain_sec * 100 / (focus_min * 60))"},
+                    ]},
+                ],
+            },
+            "elements": [
+                {"id": "c0", "type": "card", "x": 24, "y": 52, "w": 362, "h": 340},
+                {"id": "t0", "type": "hero", "tier": "title", "x": 44, "y": 62, "w": 322, "h": 30, "text": "番茄专注"},
+                {"id": "a0", "type": "arc", "x": 145, "y": 100, "w": 120, "h": 120, "val_var": "progress"},
+                {"id": "b1", "type": "bar", "x": 64, "y": 230, "w": 282, "h": 14, "val_var": "empty_val"},
+                {"id": "s0", "type": "text", "tier": "body", "x": 44, "y": 260, "w": 322, "h": 24, "text": "剩余 {remain_sec/60}:{remain_sec%60} · {status_text}"},
+                {"id": "b0", "type": "button", "x": 115, "y": 320, "w": 180, "h": 42, "label": "开始/暂停"},
+            ],
+        }
+        ds_r = ai_twin_sim.render_skill_frames(ds_pomo_style)
+        ds_c = ai_twin_sim.critique_frames(ds_r, "番茄专注时钟")
+        interp_ok = ai_twin_sim._interp_text("剩余 {remain_sec/60}:{remain_sec%60}", {"remain_sec": 1500}) == "剩余 25:00"
+        check(
+            ds_r["states"][1]["remain_sec"] < 1500
+            and ds_r["states"][1]["progress"] > 0
+            and ds_r["states"][1]["status_text"] == "专注中"
+            and interp_ok
+            and ds_c["passed"] is True,
+            "LLM 字符串条件(op=if/cond) + 裸算式 + {remain_sec/60}:{remain_sec%%60} 插值 + 空串 val_var 通过 (score=%s)" % ds_c["score"],
+        )
+
+        # 验证 LLM 调用失败时记录 llm_error 且绝不泄露 key
+        os.environ["LLM_API_KEY"] = "sk-never-leak-this-secret"
+        os.environ["LLM_API_URL"] = "http://127.0.0.1:1/invalid_llm"
+        err_res = ai_twin_sim.run_twin_sim_loop("测试失败透传", max_rounds=0)
+        os.environ.pop("LLM_API_KEY", None)
+        os.environ.pop("LLM_API_URL", None)
+        check(
+            err_res.get("llm_mode") == "local_fallback"
+            and bool(err_res.get("llm_error"))
+            and "sk-never-leak" not in str(err_res.get("llm_error")),
+            "LLM 调用失败透传 llm_error (%s) 且绝不泄露 key" % err_res.get("llm_error"),
         )
     finally:
         for k, v in saved_loop.items():
